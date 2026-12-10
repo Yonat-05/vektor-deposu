@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# File: .githooks/pre-commit
+# Author: TASK-4
+# Purpose: Blocks commits whose team files are unformatted or break the
+#   repository rules. Install once per clone with "make hooks". Fix with
+#   "make fmt", then commit again.
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+make --no-print-directory fmt-check style
