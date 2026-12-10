@@ -416,12 +416,16 @@ func exportedSpecNames(genericDeclaration *ast.GenDecl) []string {
 }
 
 // receiverTypeName returns the bare type name of a method receiver, without
-// pointer stars or type parameters.
+// pointer stars or type parameters, or an empty string when the parser
+// recovered from a receiver list with no fields.
 // Author: TASK-4
 // Time: O(1).
 // Space: O(1).
 // Syscalls: none
 func receiverTypeName(receiverList *ast.FieldList) string {
+	if len(receiverList.List) == 0 {
+		return ""
+	}
 	receiverExpression := receiverList.List[0].Type
 	for {
 		switch typedExpression := receiverExpression.(type) {

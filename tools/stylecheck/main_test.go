@@ -197,6 +197,7 @@ func FuzzCheckFileContent(fuzzState *testing.F) {
 	fuzzState.Add([]byte(joinedValidSource()))
 	fuzzState.Add([]byte("package x\nfunc f() { /* c */ }\n"))
 	fuzzState.Add([]byte{0xff, 0x00, '\n'})
+	fuzzState.Add([]byte(joinedValidSource() + "func () Broken() {}\n"))
 	fuzzState.Fuzz(func(fuzzTarget *testing.T, fuzzedContent []byte) {
 		checkFileContent("fuzz/fuzz.go", fuzzedContent)
 	})
