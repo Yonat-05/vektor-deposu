@@ -1,0 +1,85 @@
+# File: .github/workflows/ci.yml
+# Author: TASK-4
+# Purpose: Pull request and main-branch checks. Every job calls a Makefile
+#   target, so "make <target>" reproduces any failure locally.
+#   format  team files must already be formatted (gofumpt + goimports)
+#   lint    golangci-lint and the repository rules (tools/stylecheck)
+#   test    unit tests with the race detector, plus one pass of benchmarks
+#   fuzz    every Fuzz target for 30 seconds
+#   smoke   a real 3-node local cluster: join, load, GET, ASK, kill -9
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  format:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: make fmt-check
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: make lint
+      - run: make style
+
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: make test
+      - run: make bench
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coverage
+          path: bin/coverage.out
+
+  fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: make fuzz FUZZ_TIME=30s
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-failing-inputs
+          path: "**/testdata/fuzz/**"
+
+  smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: sudo apt-get update && sudo apt-get install -y netcat-openbsd
+      - run: make smoke SMOKE_CLEAN=1
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-logs
+          path: veri/log/
