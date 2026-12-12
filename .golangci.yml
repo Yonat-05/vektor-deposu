@@ -1,0 +1,91 @@
+# File: .golangci.yml
+# Author: TASK-4
+# Purpose: Formatter and linter configuration for team files.
+# golangci-lint v2. Run it through the Makefile:
+#   make fmt        rewrite files with the team formatters
+#   make fmt-check  fail if any file is not formatted (used by CI and the hook)
+#   make lint       run the linters below
+# Template (teacher) files are excluded from both formatters and linters; the
+# list mirrors the Go entries of .style-exempt. Keep the two in sync.
+version: "2"
+
+formatters:
+  enable:
+    - gofumpt
+    - goimports
+  settings:
+    gofumpt:
+      module-path: vektordeposu
+      extra:
+        group-params: true
+        clothe-returns: true
+    goimports:
+      local-prefixes:
+        - vektordeposu
+  exclusions:
+    generated: lax
+    paths: &templatePaths
+      - ^kumepb/
+      - ^uygulama/
+      - ^cmd/dugum/main\.go$
+      - ^cmd/koordinator/main\.go$
+      - ^cmd/onbellek/main\.go$
+      - ^cmd/sahte-embedder/main\.go$
+      - ^cmd/vektorle/main\.go$
+      - ^cmd/yuk/main\.go$
+      - ^dugum/bellek\.go$
+      - ^dugum/depo\.go$
+      - ^dugum/disk\.go$
+      - ^dugum/sunucu\.go$
+      - ^dugum/uyelik\.go$
+      - ^koordinator/ayarlar\.go$
+      - ^koordinator/basit_yerlesim\.go$
+      - ^koordinator/embedder\.go$
+      - ^koordinator/kume\.go$
+      - ^koordinator/protokol\.go$
+      - ^koordinator/sunucu\.go$
+      - ^koordinator/uretici\.go$
+      - ^koordinator/yerlesim\.go$
+      - ^vektor/vektor\.go$
+
+linters:
+  default: standard
+  enable:
+    - errorlint
+    - gocritic
+    - misspell
+    - nolintlint
+    - revive
+    - varnamelen
+  settings:
+    misspell:
+      locale: US
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+    varnamelen:
+      max-distance: 3
+      min-name-length: 4
+      check-receiver: true
+      check-return: true
+      check-type-param: true
+      ignore-names:
+        - err
+        - ctx
+        - id
+      ignore-decls:
+        - t *testing.T
+        - b *testing.B
+        - f *testing.F
+    revive:
+      rules:
+        - name: exported
+        - name: var-naming
+        - name: receiver-naming
+        - name: error-naming
+        - name: error-strings
+        - name: unexported-return
+        - name: indent-error-flow
+  exclusions:
+    generated: lax
+    paths: *templatePaths

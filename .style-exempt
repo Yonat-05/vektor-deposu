@@ -1,0 +1,46 @@
+# Paths owned by the course template (teacher). The style checker, formatter and
+# linters skip them. A line ending in "/" exempts a whole directory.
+# When a TASK member takes over a template file (for example dugum/disk.go),
+# they delete its line here in the same pull request and bring it up to the rules.
+kumepb/
+odev/
+uygulama/
+veri/
+.dockerignore
+.env
+.gitignore
+Dockerfile
+LICENSE
+README.md
+cmd/dugum/main.go
+cmd/koordinator/main.go
+cmd/onbellek/main.go
+cmd/sahte-embedder/main.go
+cmd/vektorle/main.go
+cmd/yuk/main.go
+docker-compose.yml
+dugum/bellek.go
+dugum/depo.go
+dugum/disk.go
+dugum/sunucu.go
+dugum/uyelik.go
+go.mod
+go.sum
+koordinator/ayarlar.go
+koordinator/basit_yerlesim.go
+koordinator/embedder.go
+koordinator/kume.go
+koordinator/protokol.go
+koordinator/sunucu.go
+koordinator/uretici.go
+koordinator/yerlesim.go
+kume.conf
+proto/kume.proto
+scripts/cokme-testi.sh
+scripts/dil-modeli.sh
+scripts/kume-makinesi.sh
+scripts/sor.sh
+scripts/strace-dugum.sh
+scripts/yerel-kume.sh
+scripts/yukle.sh
+vektor/vektor.go
