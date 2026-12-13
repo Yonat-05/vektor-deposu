@@ -21,7 +21,6 @@ cmd/yuk/main.go
 docker-compose.yml
 dugum/bellek.go
 dugum/depo.go
-dugum/disk.go
 dugum/sunucu.go
 dugum/uyelik.go
 go.mod

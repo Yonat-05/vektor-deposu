@@ -35,7 +35,6 @@ formatters:
       - ^cmd/yuk/main\.go$
       - ^dugum/bellek\.go$
       - ^dugum/depo\.go$
-      - ^dugum/disk\.go$
       - ^dugum/sunucu\.go$
       - ^dugum/uyelik\.go$
       - ^koordinator/ayarlar\.go$
