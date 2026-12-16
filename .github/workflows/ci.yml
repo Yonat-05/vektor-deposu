@@ -5,6 +5,7 @@
 #   format  team files must already be formatted (gofumpt + goimports)
 #   lint    golangci-lint and the repository rules (tools/stylecheck)
 #   test    unit tests with the race detector, plus one pass of benchmarks
+#   bench   every benchmark measured; the numbers are shown in the run summary
 #   fuzz    every Fuzz target for 30 seconds
 #   smoke   a real 3-node local cluster: join, load, GET, ASK, kill -9
 name: ci
@@ -54,6 +55,31 @@ jobs:
         with:
           name: coverage
           path: bin/coverage.out
+
+  bench:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: make bench-report
+      - if: always()
+        run: |
+          {
+            echo "## Benchmarks"
+            echo
+            echo "Measured on a shared GitHub runner: compare runs only roughly."
+            echo
+            echo '```'
+            grep -E '^(goos|goarch|pkg|cpu|Benchmark)' bin/bench.txt || echo "no benchmark output"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench
+          path: bin/bench.txt
 
   fuzz:
     runs-on: ubuntu-latest

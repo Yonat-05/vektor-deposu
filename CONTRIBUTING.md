@@ -322,9 +322,12 @@ Notes:
   recovery: the result is a valid prefix of the input). When a fuzz run
   fails, Go saves the input under the package's `testdata/fuzz/`. Commit that
   file together with the fix: it then runs as a normal test forever.
-- **Benchmarks** in CI run once (`-benchtime=1x`) only to prove they still
-  work. Real measurements (M1 to M5) follow the assignment's rules: at least 3
-  runs, machine details, and an interpretation.
+- **Benchmarks** run once (`-benchtime=1x`) in the `test` job only to prove
+  they still work. The `bench` job measures them (`make bench-report`) and
+  shows the numbers in the run's summary page; they come from a shared
+  runner, so compare them only roughly. Real measurements (M1 to M5) follow
+  the assignment's rules: at least 3 runs, machine details, and an
+  interpretation.
 - **Smoke test** (`tools/smoke-test.sh`): starts 1 coordinator and 3 nodes
   without Docker, loads the sample tale, checks `GET`, `ASK`, `STATS`, then
   kills a node with `kill -9` and waits for it to be marked `OLU`. Run it with
@@ -344,6 +347,7 @@ with the same command.
 | `format` | `make fmt-check` | a team file is not formatted |
 | `lint` | `make lint`, `make style` | a linter or a repository rule fails |
 | `test` | `make test`, `make bench` | a test fails, a race is found, a benchmark breaks |
+| `bench` | `make bench-report` | a benchmark fails; the numbers appear in the run summary and as an artifact |
 | `fuzz` | `make fuzz FUZZ_TIME=30s` | a fuzz target finds a crashing input (uploaded as an artifact) |
 | `smoke` | `make smoke SMOKE_CLEAN=1` | the local cluster does not start or answer (logs uploaded) |
 

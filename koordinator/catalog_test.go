@@ -3,13 +3,19 @@
 // Purpose: Tests for katalog.log: the header and record format, the byte
 //   offset of every field, opening and creating the file with openat2 and
 //   with the openat fallback, scanning records after a simulated crash,
-//   and appending records, alone and from many goroutines at once.
+//   appending records, alone and from many goroutines at once, the
+//   reserve, commit and abort steps, erasing leftovers at open, lookup,
+//   count and close, including use after close, a file cut or damaged at
+//   every byte offset, a fuzz target for the scan, and benchmarks for
+//   append, scan, index build and lookup.
 // Imports:
 //   - errors: Is for matching the catalog errors and errno values
 //   - os: WriteFile and Symlink to prepare files for the open tests
 //   - path/filepath: Join for paths inside the temporary directory
-//   - sync: WaitGroup for the concurrent append test
-//   - testing: T for the tests
+//   - sync: WaitGroup for the concurrent tests
+//   - sync/atomic: Int32 to count the winners of a contested reservation
+//   - slices: Equal to compare the node ids that lookup returns
+//   - testing: T, F, B and TB for tests, fuzzing and benchmarks
 //   - unsafe: Offsetof for the on-disk position of each field
 //   - golang.org/x/sys/unix: Pwrite, Ftruncate, Close and ELOOP for the
 //     file tests
@@ -22,7 +28,9 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"unsafe"
 
@@ -131,21 +139,21 @@ func TestCatalogFieldOffsetsMatchTheFileLayout(testState *testing.T) {
 // Time: O(1).
 // Space: O(1) memory; 1 GiB of address space for the mapping.
 // Syscalls: those of openCatalogFiles; munmap and close at cleanup
-func openTestCatalog(testState *testing.T, dataDirectory string) (int, uint64, []byte) {
+func openTestCatalog(testState *testing.T, dataDirectory string) (fileFD int, fileSize uint64, mapping []byte) {
 	testState.Helper()
-	fileFD, fileSize, mapping, openError := openCatalogFiles(dataDirectory)
+	openedFD, openedSize, openedMapping, openError := openCatalogFiles(dataDirectory)
 	if openError != nil {
 		testState.Fatal(openError)
 	}
 	testState.Cleanup(func() {
-		if unmapError := munmapCatalogUnchecked(mapping); unmapError != nil {
+		if unmapError := munmapCatalogUnchecked(openedMapping); unmapError != nil {
 			testState.Error(unmapError)
 		}
-		if closeError := unix.Close(fileFD); closeError != nil {
+		if closeError := unix.Close(openedFD); closeError != nil {
 			testState.Error(closeError)
 		}
 	})
-	return fileFD, fileSize, mapping
+	return openedFD, openedSize, openedMapping
 }
 
 // writeTestRecords appends recordCount valid records with ids 100, 101, ...
@@ -367,7 +375,7 @@ func TestOpenCatalogFilesRefusesASymbolicLink(testState *testing.T) {
 // Time: O(n) for n records already in the file.
 // Space: O(n) for the index.
 // Syscalls: those of openCatalogFiles
-func newTestCatalog(testState *testing.T, dataDirectory string) *catalog {
+func newTestCatalog(testState *testing.T, dataDirectory string) (scannedCatalog *catalog) {
 	testState.Helper()
 	fileFD, fileSize, mapping := openTestCatalog(testState, dataDirectory)
 	view, viewError := newCatalogView(mapping, fileSize)
@@ -493,5 +501,480 @@ func TestAppendRecordFromManyGoroutines(testState *testing.T) {
 	reopenedCatalog := newTestCatalog(testState, dataDirectory)
 	if len(reopenedCatalog.view.records) != goroutineCount+1 || len(reopenedCatalog.recordIndexByID) != goroutineCount+1 {
 		testState.Fatalf("want %d records after reopening, got %d", goroutineCount+1, len(reopenedCatalog.view.records))
+	}
+}
+
+// openTestCatalogAt opens the catalog in dataDirectory with openCatalogAt
+// and registers the cleanup that closes it when the test ends; a test may
+// also close it itself.
+// Author: TASK-4
+// Time: O(n) for n records already in the file.
+// Space: O(n) for the index.
+// Syscalls: those of openCatalogAt; those of close at cleanup
+func openTestCatalogAt(testState *testing.T, dataDirectory string) (openedCatalog *catalog) {
+	testState.Helper()
+	testCatalog, openError := openCatalogAt(dataDirectory)
+	if openError != nil {
+		testState.Fatal(openError)
+	}
+	testState.Cleanup(func() {
+		if closeError := testCatalog.close(); closeError != nil {
+			testState.Error(closeError)
+		}
+	})
+	return testCatalog
+}
+
+// TestReserveCommitAbortFollowTheAddSteps walks one id through every
+// order of the three steps and checks the result of each.
+// Author: TASK-4
+func TestReserveCommitAbortFollowTheAddSteps(testState *testing.T) {
+	openedCatalog := openTestCatalogAt(testState, testState.TempDir())
+	stepCases := []struct {
+		stepName      string
+		runStep       func() error
+		expectedError error
+	}{
+		{"first reserve", func() error { return openedCatalog.reserve(1) }, nil},
+		{"reserve while pending", func() error { return openedCatalog.reserve(1) }, ErrVar},
+		{"abort", func() error { return openedCatalog.abort(1) }, nil},
+		{"abort twice", func() error { return openedCatalog.abort(1) }, errCatalogRecordNotReserved},
+		{"reserve after abort", func() error { return openedCatalog.reserve(1) }, nil},
+		{"commit", func() error { return openedCatalog.commit(1, []uint32{2, 3}) }, nil},
+		{"commit twice", func() error { return openedCatalog.commit(1, []uint32{2, 3}) }, errCatalogRecordNotReserved},
+		{"reserve a stored id", func() error { return openedCatalog.reserve(1) }, ErrVar},
+		{"commit without reserve", func() error { return openedCatalog.commit(2, []uint32{2}) }, errCatalogRecordNotReserved},
+		{"reserve another id", func() error { return openedCatalog.reserve(2) }, nil},
+		{"commit with no nodes", func() error { return openedCatalog.commit(2, nil) }, errCatalogRecordReplicaCount},
+		{"reserve after a failed commit", func() error { return openedCatalog.reserve(2) }, nil},
+	}
+	for _, stepCase := range stepCases {
+		if stepResult := stepCase.runStep(); !errors.Is(stepResult, stepCase.expectedError) {
+			testState.Errorf("%s: got %v, want %v", stepCase.stepName, stepResult, stepCase.expectedError)
+		}
+	}
+	if len(openedCatalog.view.records) != 1 || openedCatalog.view.records[openedCatalog.recordIndexByID[1]].recordID != 1 {
+		testState.Fatal("exactly the committed record must be stored and indexed")
+	}
+}
+
+// TestReserveLetsExactlyOneGoroutineWin starts many goroutines that
+// reserve the same id at once; one must get nil and the rest ErrVar. The
+// winner commits, and the id must then be stored once. Run with -race, it
+// also checks the locking.
+// Author: TASK-4
+func TestReserveLetsExactlyOneGoroutineWin(testState *testing.T) {
+	const goroutineCount = 64
+	const contestedRecordID = 77
+	openedCatalog := openTestCatalogAt(testState, testState.TempDir())
+	var waitGroup sync.WaitGroup
+	var winnerCount atomic.Int32
+	for range goroutineCount {
+		waitGroup.Add(1)
+		go func() {
+			defer waitGroup.Done()
+			reserveError := openedCatalog.reserve(contestedRecordID)
+			if reserveError == nil {
+				winnerCount.Add(1)
+				if commitError := openedCatalog.commit(contestedRecordID, []uint32{1, 2}); commitError != nil {
+					testState.Error(commitError)
+				}
+			} else if !errors.Is(reserveError, ErrVar) {
+				testState.Errorf("got %v, want nil or %v", reserveError, ErrVar)
+			}
+		}()
+	}
+	waitGroup.Wait()
+	if winnerCount.Load() != 1 || len(openedCatalog.view.records) != 1 || len(openedCatalog.pendingRecordIDs) != 0 {
+		testState.Fatalf("want 1 winner, 1 record and nothing pending; got %d winners, %d records, %d pending",
+			winnerCount.Load(), len(openedCatalog.view.records), len(openedCatalog.pendingRecordIDs))
+	}
+}
+
+// TestOpenCatalogAtErasesLeftoversAfterTheLastRecord stores two records,
+// then writes junk into the next slot and a later one, as a crash in the
+// middle of a write can. Opening again must keep the two records and turn
+// every byte after them back to zero.
+// Author: TASK-4
+func TestOpenCatalogAtErasesLeftoversAfterTheLastRecord(testState *testing.T) {
+	dataDirectory := testState.TempDir()
+	firstCatalog := openTestCatalogAt(testState, dataDirectory)
+	for recordID := range uint64(2) {
+		if appendError := firstCatalog.appendRecord(recordID, []uint32{1, 2}); appendError != nil {
+			testState.Fatal(appendError)
+		}
+	}
+	recordsEnd := int64(catalogHeaderSize + 2*catalogRecordSize)
+	for _, junkOffset := range []int64{recordsEnd, recordsEnd + 3*catalogRecordSize + 5} {
+		if _, writeError := unix.Pwrite(firstCatalog.fileFD, []byte("junk left by a crash"), junkOffset); writeError != nil {
+			testState.Fatal(writeError)
+		}
+	}
+	reopenedCatalog := openTestCatalogAt(testState, dataDirectory)
+	if len(reopenedCatalog.view.records) != 2 {
+		testState.Fatalf("want 2 records, got %d", len(reopenedCatalog.view.records))
+	}
+	for byteOffset, fileByte := range reopenedCatalog.mapping[recordsEnd:reopenedCatalog.fileSize] {
+		if fileByte != 0 {
+			testState.Fatalf("byte %d after the last record is %#x, want 0", byteOffset, fileByte)
+		}
+	}
+	if appendError := reopenedCatalog.appendRecord(2, []uint32{1}); appendError != nil {
+		testState.Fatalf("appending after the cleanup: %v", appendError)
+	}
+}
+
+// TestOpenCatalogAtReportsADamagedHeader checks that a damaged header
+// makes openCatalogAt fail and that the file is not rewritten.
+// Author: TASK-4
+func TestOpenCatalogAtReportsADamagedHeader(testState *testing.T) {
+	dataDirectory := testState.TempDir()
+	damagedContent := make([]byte, 4096)
+	copy(damagedContent, "not a catalog")
+	catalogPath := filepath.Join(dataDirectory, catalogFileName)
+	if writeError := os.WriteFile(catalogPath, damagedContent, catalogFilePermissions); writeError != nil {
+		testState.Fatal(writeError)
+	}
+	if _, openError := openCatalogAt(dataDirectory); !errors.Is(openError, errCatalogHeaderInvalid) {
+		testState.Fatalf("got %v, want %v", openError, errCatalogHeaderInvalid)
+	}
+	contentAfterOpen, readError := os.ReadFile(catalogPath)
+	if readError != nil {
+		testState.Fatal(readError)
+	}
+	if string(contentAfterOpen[:13]) != "not a catalog" {
+		testState.Fatal("a damaged header must not be overwritten")
+	}
+}
+
+// TestLookupAndCountSeeOnlyCommittedRecords checks that lookup returns
+// exactly the nodes of a committed record as a private copy, that a
+// reserved or unknown id is not found, and that count follows the commits.
+// Author: TASK-4
+func TestLookupAndCountSeeOnlyCommittedRecords(testState *testing.T) {
+	openedCatalog := openTestCatalogAt(testState, testState.TempDir())
+	for _, recordID := range []uint64{5, 6} {
+		if reserveError := openedCatalog.reserve(recordID); reserveError != nil {
+			testState.Fatal(reserveError)
+		}
+	}
+	if commitError := openedCatalog.commit(5, []uint32{0, 8}); commitError != nil {
+		testState.Fatal(commitError)
+	}
+	nodeIDs, found := openedCatalog.lookup(5)
+	if !found || !slices.Equal(nodeIDs, []uint32{0, 8}) {
+		testState.Fatalf("lookup(5) = %v, %v; want [0 8], true", nodeIDs, found)
+	}
+	nodeIDs[0] = 99
+	if secondNodeIDs, _ := openedCatalog.lookup(5); secondNodeIDs[0] != 0 {
+		testState.Fatal("changing the result of lookup must not change the catalog")
+	}
+	for _, missingRecordID := range []uint64{6, 7} {
+		if missingNodeIDs, missingFound := openedCatalog.lookup(missingRecordID); missingFound || missingNodeIDs != nil {
+			testState.Errorf("lookup(%d) = %v, %v; want nil, false", missingRecordID, missingNodeIDs, missingFound)
+		}
+	}
+	if recordCount := openedCatalog.count(); recordCount != 1 {
+		testState.Fatalf("count is %d, want 1", recordCount)
+	}
+}
+
+// TestCloseMakesTheCatalogRefuseFurtherUse closes a catalog twice and
+// checks every method afterwards, then opens the file again and checks
+// that the committed record is still there.
+// Author: TASK-4
+func TestCloseMakesTheCatalogRefuseFurtherUse(testState *testing.T) {
+	dataDirectory := testState.TempDir()
+	openedCatalog := openTestCatalogAt(testState, dataDirectory)
+	if appendError := openedCatalog.appendRecord(5, []uint32{1, 2}); appendError != nil {
+		testState.Fatal(appendError)
+	}
+	for closeAttempt := range 2 {
+		if closeError := openedCatalog.close(); closeError != nil {
+			testState.Fatalf("close number %d: %v", closeAttempt+1, closeError)
+		}
+	}
+	if nodeIDs, found := openedCatalog.lookup(5); found || nodeIDs != nil {
+		testState.Errorf("lookup after close = %v, %v; want nil, false", nodeIDs, found)
+	}
+	if recordCount := openedCatalog.count(); recordCount != 0 {
+		testState.Errorf("count after close is %d, want 0", recordCount)
+	}
+	closedCases := map[string]struct {
+		stepResult    error
+		expectedError error
+	}{
+		"reserve":      {openedCatalog.reserve(6), errCatalogClosed},
+		"appendRecord": {openedCatalog.appendRecord(6, []uint32{1}), errCatalogClosed},
+		"commit":       {openedCatalog.commit(6, []uint32{1}), errCatalogRecordNotReserved},
+		"abort":        {openedCatalog.abort(6), errCatalogRecordNotReserved},
+	}
+	for stepName, closedCase := range closedCases {
+		if !errors.Is(closedCase.stepResult, closedCase.expectedError) {
+			testState.Errorf("%s after close: got %v, want %v", stepName, closedCase.stepResult, closedCase.expectedError)
+		}
+	}
+	reopenedCatalog := openTestCatalogAt(testState, dataDirectory)
+	if nodeIDs, found := reopenedCatalog.lookup(5); !found || !slices.Equal(nodeIDs, []uint32{1, 2}) || reopenedCatalog.count() != 1 {
+		testState.Fatalf("after reopening: lookup(5) = %v, %v and count %d; want [1 2], true and 1", nodeIDs, found, reopenedCatalog.count())
+	}
+}
+
+// TestLookupAndCountDuringCommits reads the catalog from several
+// goroutines while others commit new records. Run with -race, it checks
+// that readers and writers lock correctly; every id must be found at the
+// end.
+// Author: TASK-4
+func TestLookupAndCountDuringCommits(testState *testing.T) {
+	const writerCount = 16
+	openedCatalog := openTestCatalogAt(testState, testState.TempDir())
+	var waitGroup sync.WaitGroup
+	for writerIndex := range uint64(writerCount) {
+		waitGroup.Add(2)
+		go func() {
+			defer waitGroup.Done()
+			if reserveError := openedCatalog.reserve(writerIndex); reserveError != nil {
+				testState.Error(reserveError)
+				return
+			}
+			if commitError := openedCatalog.commit(writerIndex, []uint32{1, 2}); commitError != nil {
+				testState.Error(commitError)
+			}
+		}()
+		go func() {
+			defer waitGroup.Done()
+			for readerRecordID := range uint64(writerCount) {
+				if nodeIDs, found := openedCatalog.lookup(readerRecordID); found && len(nodeIDs) != 2 {
+					testState.Errorf("lookup(%d) returned %v", readerRecordID, nodeIDs)
+				}
+				if openedCatalog.count() > writerCount {
+					testState.Error("count is larger than the number of commits")
+				}
+			}
+		}()
+	}
+	waitGroup.Wait()
+	for recordID := range uint64(writerCount) {
+		if _, found := openedCatalog.lookup(recordID); !found {
+			testState.Errorf("id %d was committed but is not found", recordID)
+		}
+	}
+}
+
+// buildCatalogBytes returns the bytes of a valid katalog.log that holds
+// recordCount records with ids 0, 1, 2, ..., built in memory without
+// touching a file. Every record uses all four node slots and its last byte
+// is not zero, so a record that lost any of its final bytes differs from
+// the complete one; a file is padded with zeros, which would otherwise
+// hide such a cut. The slice is exactly as long as the header and the
+// records.
+// Author: TASK-4
+// Time: O(n) for n records.
+// Space: O(n).
+// Syscalls: getrandom for the header salt
+func buildCatalogBytes(testState testing.TB, recordCount int) (catalogBytes []byte) {
+	testState.Helper()
+	header, headerError := newCatalogHeader()
+	if headerError != nil {
+		testState.Fatal(headerError)
+	}
+	builtBytes := make([]byte, catalogHeaderSize, catalogHeaderSize+recordCount*catalogRecordSize)
+	copy(builtBytes, headerAsBytes(header))
+	previousChecksum := header.headerCrc32c
+	for recordIndex := range recordCount {
+		record, recordError := newCatalogRecord(previousChecksum, catalogRecordTypeAdd, catalogMaxNodeCount, uint64(recordIndex), [catalogMaxNodeCount]uint32{1, 2, 3, 0xFFFFFFFF})
+		if recordError != nil {
+			testState.Fatal(recordError)
+		}
+		builtBytes = append(builtBytes, recordAsBytes(record)...)
+		previousChecksum = record.chainedCrc32c
+	}
+	return builtBytes
+}
+
+// openCatalogWithContent writes fileContent as katalog.log into a fresh
+// directory and opens it with openCatalogAt, returning the catalog or the
+// error of the open. The catalog is closed when the test ends.
+// Author: TASK-4
+// Time: O(n) in the length of the content.
+// Space: O(n) for the index.
+// Syscalls: those of os.WriteFile and openCatalogAt
+func openCatalogWithContent(testState *testing.T, fileContent []byte) (openedCatalog *catalog, openError error) {
+	testState.Helper()
+	dataDirectory := testState.TempDir()
+	if writeError := os.WriteFile(filepath.Join(dataDirectory, catalogFileName), fileContent, catalogFilePermissions); writeError != nil {
+		testState.Fatal(writeError)
+	}
+	testCatalog, testOpenError := openCatalogAt(dataDirectory)
+	if testOpenError != nil {
+		return nil, testOpenError
+	}
+	testState.Cleanup(func() { _ = testCatalog.close() })
+	return testCatalog, nil
+}
+
+// TestCatalogSurvivesACutAtEveryByteOffset simulates a crash at every
+// point of writing a 4-record catalog: for each length from nothing to the
+// whole file, only that prefix is on disk. Opening must keep exactly the
+// records that are complete, each must be found, and the catalog must
+// accept a new record afterwards.
+// Author: TASK-4
+func TestCatalogSurvivesACutAtEveryByteOffset(testState *testing.T) {
+	const writtenRecordCount = 4
+	completeBytes := buildCatalogBytes(testState, writtenRecordCount)
+	for cutLength := range len(completeBytes) + 1 {
+		expectedCount := uint64(0)
+		if cutLength >= catalogHeaderSize {
+			expectedCount = uint64((cutLength - catalogHeaderSize) / catalogRecordSize)
+		}
+		openedCatalog, openError := openCatalogWithContent(testState, completeBytes[:cutLength])
+		if openError != nil {
+			testState.Fatalf("cut at %d: %v", cutLength, openError)
+		}
+		if recordCount := openedCatalog.count(); recordCount != expectedCount {
+			testState.Fatalf("cut at %d: %d records survive, want %d", cutLength, recordCount, expectedCount)
+		}
+		for recordID := range expectedCount {
+			if _, found := openedCatalog.lookup(recordID); !found {
+				testState.Fatalf("cut at %d: record %d is complete but not found", cutLength, recordID)
+			}
+		}
+		if appendError := openedCatalog.appendRecord(1000, []uint32{3}); appendError != nil {
+			testState.Fatalf("cut at %d: appending afterwards: %v", cutLength, appendError)
+		}
+		if closeError := openedCatalog.close(); closeError != nil {
+			testState.Fatalf("cut at %d: %v", cutLength, closeError)
+		}
+	}
+}
+
+// TestCatalogDetectsADamagedByteAtEveryOffset inverts one byte at a time
+// in a 4-record catalog. Damage in the header must be reported as an
+// invalid header; damage in a record must end the log just before it.
+// Author: TASK-4
+func TestCatalogDetectsADamagedByteAtEveryOffset(testState *testing.T) {
+	const writtenRecordCount = 4
+	completeBytes := buildCatalogBytes(testState, writtenRecordCount)
+	for damagedOffset := range completeBytes {
+		damagedBytes := slices.Clone(completeBytes)
+		damagedBytes[damagedOffset] ^= 0xFF
+		openedCatalog, openError := openCatalogWithContent(testState, damagedBytes)
+		if damagedOffset < catalogHeaderSize {
+			if !errors.Is(openError, errCatalogHeaderInvalid) {
+				testState.Fatalf("damage at %d: got %v, want %v", damagedOffset, openError, errCatalogHeaderInvalid)
+			}
+			continue
+		}
+		if openError != nil {
+			testState.Fatalf("damage at %d: %v", damagedOffset, openError)
+		}
+		expectedCount := uint64((damagedOffset - catalogHeaderSize) / catalogRecordSize)
+		if recordCount := openedCatalog.count(); recordCount != expectedCount {
+			testState.Fatalf("damage at %d: %d records survive, want %d", damagedOffset, recordCount, expectedCount)
+		}
+		if closeError := openedCatalog.close(); closeError != nil {
+			testState.Fatalf("damage at %d: %v", damagedOffset, closeError)
+		}
+	}
+}
+
+// FuzzParseCatalog feeds arbitrary bytes to the scan of katalog.log. It
+// must never panic or read outside the input, and the records it accepts
+// must fit inside the input and form an unbroken CRC chain.
+// Author: TASK-4
+func FuzzParseCatalog(fuzzState *testing.F) {
+	validBytes := buildCatalogBytes(fuzzState, 3)
+	fuzzState.Add(validBytes)
+	fuzzState.Add(validBytes[:catalogHeaderSize])
+	fuzzState.Add(validBytes[:len(validBytes)-5])
+	fuzzState.Add([]byte{})
+	fuzzState.Fuzz(func(fuzzTarget *testing.T, fuzzedContent []byte) {
+		alignedContent := make([]byte, len(fuzzedContent))
+		copy(alignedContent, fuzzedContent)
+		view, viewError := newCatalogView(alignedContent, uint64(len(alignedContent)))
+		if viewError != nil {
+			return
+		}
+		if catalogHeaderSize+len(view.records)*catalogRecordSize > len(alignedContent) {
+			fuzzTarget.Fatalf("%d records do not fit in %d bytes", len(view.records), len(alignedContent))
+		}
+		previousChecksum := view.header.headerCrc32c
+		for recordIndex := range view.records {
+			if !validateCatalogRecord(previousChecksum, &view.records[recordIndex]) {
+				fuzzTarget.Fatalf("record %d was accepted but does not validate", recordIndex)
+			}
+			previousChecksum = view.records[recordIndex].chainedCrc32c
+		}
+	})
+}
+
+// benchmarkRecordCount is the catalog size the scan, index and lookup
+// benchmarks work on.
+const benchmarkRecordCount = 100_000
+
+// BenchmarkAppendRecord measures one durable append: pwrite and fsync.
+// Nearly all of the time is the fsync, so the result describes the disk
+// under the temporary directory far more than the code.
+// Author: TASK-4
+func BenchmarkAppendRecord(benchmarkState *testing.B) {
+	openedCatalog, openError := openCatalogAt(benchmarkState.TempDir())
+	if openError != nil {
+		benchmarkState.Fatal(openError)
+	}
+	benchmarkState.Cleanup(func() { _ = openedCatalog.close() })
+	nextRecordID := uint64(0)
+	for benchmarkState.Loop() {
+		if appendError := openedCatalog.appendRecord(nextRecordID, []uint32{1, 2}); appendError != nil {
+			benchmarkState.Fatal(appendError)
+		}
+		nextRecordID++
+	}
+}
+
+// BenchmarkParseCatalog measures the scan at startup: validating the
+// header and the CRC chain of 100000 records that are already in memory.
+// Author: TASK-4
+func BenchmarkParseCatalog(benchmarkState *testing.B) {
+	catalogBytes := buildCatalogBytes(benchmarkState, benchmarkRecordCount)
+	benchmarkState.SetBytes(int64(len(catalogBytes)))
+	for benchmarkState.Loop() {
+		if _, viewError := newCatalogView(catalogBytes, uint64(len(catalogBytes))); viewError != nil {
+			benchmarkState.Fatal(viewError)
+		}
+	}
+}
+
+// BenchmarkNewCatalog measures building the id index for 100000 records,
+// the other part of the startup time.
+// Author: TASK-4
+func BenchmarkNewCatalog(benchmarkState *testing.B) {
+	catalogBytes := buildCatalogBytes(benchmarkState, benchmarkRecordCount)
+	view, viewError := newCatalogView(catalogBytes, uint64(len(catalogBytes)))
+	if viewError != nil {
+		benchmarkState.Fatal(viewError)
+	}
+	for benchmarkState.Loop() {
+		if builtCatalog := newCatalog(-1, uint64(len(catalogBytes)), catalogBytes, *view); len(builtCatalog.recordIndexByID) != benchmarkRecordCount {
+			benchmarkState.Fatal("the index does not hold every record")
+		}
+	}
+}
+
+// BenchmarkLookup measures finding the nodes of one record among 100000,
+// the catalog's share of every GET.
+// Author: TASK-4
+func BenchmarkLookup(benchmarkState *testing.B) {
+	catalogBytes := buildCatalogBytes(benchmarkState, benchmarkRecordCount)
+	view, viewError := newCatalogView(catalogBytes, uint64(len(catalogBytes)))
+	if viewError != nil {
+		benchmarkState.Fatal(viewError)
+	}
+	builtCatalog := newCatalog(-1, uint64(len(catalogBytes)), catalogBytes, *view)
+	nextRecordID := uint64(0)
+	for benchmarkState.Loop() {
+		if _, found := builtCatalog.lookup(nextRecordID % benchmarkRecordCount); !found {
+			benchmarkState.Fatal("a stored record was not found")
+		}
+		nextRecordID++
 	}
 }

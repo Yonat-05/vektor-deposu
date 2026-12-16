@@ -4,8 +4,10 @@
 //   of every ADD that succeeded, and opening that file. This file holds the
 //   64-byte file header and the 32-byte record, creating, casting and
 //   validating both, opening or creating the file inside the data directory,
-//   mapping it read-only, scanning its records, and appending a record
-//   durably for each successful ADD.
+//   mapping it read-only, scanning its records, appending a record
+//   durably for each successful ADD, and the reserve, commit and abort
+//   steps that let only one of several simultaneous ADDs for an id succeed,
+//   looking a record up, counting the records, and closing the catalog.
 //   All integers are stored in the byte order of the CPU, which is
 //   little-endian on every machine the cluster runs on (x86-64 and ARM64).
 // Imports:
@@ -104,6 +106,15 @@ var (
 	// errCatalogSyncFailed means an earlier fsync failed, so nobody knows
 	// what is on disk; the coordinator must be restarted to find out.
 	errCatalogSyncFailed = errors.New("CATALOG_SYNC_FAILED")
+	// errCatalogTailWriteShort means the zeros that erase leftover bytes
+	// after the last record did not all reach the file.
+	errCatalogTailWriteShort = errors.New("CATALOG_TAIL_WRITE_SHORT")
+	// errCatalogRecordNotReserved means commit or abort was called for an
+	// id that has no reservation; the caller skipped reserve or finished
+	// the same reservation twice.
+	errCatalogRecordNotReserved = errors.New("CATALOG_RECORD_NOT_RESERVED")
+	// errCatalogClosed means the catalog was used after close.
+	errCatalogClosed = errors.New("CATALOG_CLOSED")
 	// errCatalogFull means the next record would not fit in the mapping.
 	errCatalogFull = errors.New("CATALOG_FULL")
 )
@@ -224,7 +235,7 @@ type catalogView struct {
 // Time: O(1) per attempt; interruptions are rare.
 // Space: O(1).
 // Syscalls: whatever systemCall makes
-func retryInterrupted(systemCall func() error) error {
+func retryInterrupted(systemCall func() error) (lastCallError error) {
 	for {
 		callError := systemCall()
 		if !errors.Is(callError, unix.EINTR) {
@@ -240,7 +251,7 @@ func retryInterrupted(systemCall func() error) error {
 // Time: O(n) in the length of the text.
 // Space: O(1).
 // Syscalls: none
-func kernelReleaseSupportsOpenat2(kernelRelease string) bool {
+func kernelReleaseSupportsOpenat2(kernelRelease string) (supportsOpenat2 bool) {
 	var majorVersion, minorVersion int
 	if _, scanError := fmt.Sscanf(kernelRelease, "%d.%d", &majorVersion, &minorVersion); scanError != nil {
 		return false
@@ -255,7 +266,7 @@ func kernelReleaseSupportsOpenat2(kernelRelease string) bool {
 // Time: O(1).
 // Space: O(1); the result points into headerBytes.
 // Syscalls: none
-func castMemToHeaderUnchecked(headerBytes []byte) *catalogHeader {
+func castMemToHeaderUnchecked(headerBytes []byte) (header *catalogHeader) {
 	return (*catalogHeader)(unsafe.Pointer(&headerBytes[0]))
 }
 
@@ -268,7 +279,7 @@ func castMemToHeaderUnchecked(headerBytes []byte) *catalogHeader {
 // Time: O(1).
 // Space: O(1); the result points into headerBytes.
 // Syscalls: none
-func castMemToHeader(headerBytes []byte) (*catalogHeader, error) {
+func castMemToHeader(headerBytes []byte) (header *catalogHeader, castError error) {
 	if len(headerBytes) < catalogHeaderSize {
 		return nil, errCatalogHeaderTooShort
 	}
@@ -285,7 +296,7 @@ func castMemToHeader(headerBytes []byte) (*catalogHeader, error) {
 // Time: O(1).
 // Space: O(1); the result points into the header.
 // Syscalls: none
-func headerAsBytes(header *catalogHeader) []byte {
+func headerAsBytes(header *catalogHeader) (headerBytes []byte) {
 	return unsafe.Slice((*byte)(unsafe.Pointer(header)), catalogHeaderSize)
 }
 
@@ -295,7 +306,7 @@ func headerAsBytes(header *catalogHeader) []byte {
 // Time: O(1); always 60 bytes.
 // Space: O(1).
 // Syscalls: none
-func calculateHeaderCrc32cUnchecked(headerBytes []byte) uint32 {
+func calculateHeaderCrc32cUnchecked(headerBytes []byte) (headerChecksum uint32) {
 	return crc32.Checksum(headerBytes[0:catalogHeaderChecksummedSize], castagnoliTable)
 }
 
@@ -305,7 +316,7 @@ func calculateHeaderCrc32cUnchecked(headerBytes []byte) uint32 {
 // Time: O(1).
 // Space: O(1).
 // Syscalls: none
-func validateHeader(header *catalogHeader) bool {
+func validateHeader(header *catalogHeader) (isValid bool) {
 	if header.magic != catalogHeaderMagic || header.formatVersion != catalogFormatVersion || header.recordSize != catalogRecordSize {
 		return false
 	}
@@ -320,7 +331,7 @@ func validateHeader(header *catalogHeader) bool {
 // Time: O(1).
 // Space: O(1).
 // Syscalls: getrandom; clock_gettime only on systems without a vDSO clock
-func newCatalogHeader() (*catalogHeader, error) {
+func newCatalogHeader() (newHeader *catalogHeader, saltError error) {
 	var saltBytes [8]byte
 	var readCount int
 	readError := retryInterrupted(func() error {
@@ -348,7 +359,7 @@ func newCatalogHeader() (*catalogHeader, error) {
 // Time: O(1).
 // Space: O(1); the result points into the record.
 // Syscalls: none
-func recordAsBytes(record *catalogRecord) []byte {
+func recordAsBytes(record *catalogRecord) (recordBytes []byte) {
 	return unsafe.Slice((*byte)(unsafe.Pointer(record)), catalogRecordSize)
 }
 
@@ -358,7 +369,7 @@ func recordAsBytes(record *catalogRecord) []byte {
 // Time: O(1); always 28 bytes.
 // Space: O(1).
 // Syscalls: none
-func calculateRecordCrc32c(previousChecksum uint32, record *catalogRecord) uint32 {
+func calculateRecordCrc32c(previousChecksum uint32, record *catalogRecord) (chainedChecksum uint32) {
 	return crc32.Update(previousChecksum, castagnoliTable, recordAsBytes(record)[catalogRecordChecksumSize:])
 }
 
@@ -370,7 +381,7 @@ func calculateRecordCrc32c(previousChecksum uint32, record *catalogRecord) uint3
 // Time: O(1).
 // Space: O(1).
 // Syscalls: none
-func newCatalogRecord(previousChecksum uint32, recordType, replicaCount uint8, recordID uint64, nodeIDs [catalogMaxNodeCount]uint32) (*catalogRecord, error) {
+func newCatalogRecord(previousChecksum uint32, recordType, replicaCount uint8, recordID uint64, nodeIDs [catalogMaxNodeCount]uint32) (newRecord *catalogRecord, inputError error) {
 	if recordType != catalogRecordTypeAdd {
 		return nil, errCatalogRecordType
 	}
@@ -390,7 +401,7 @@ func newCatalogRecord(previousChecksum uint32, recordType, replicaCount uint8, r
 // Time: O(1).
 // Space: O(1); the result points into recordBytes.
 // Syscalls: none
-func castMemToRecordUnchecked(recordBytes []byte) *catalogRecord {
+func castMemToRecordUnchecked(recordBytes []byte) (record *catalogRecord) {
 	return (*catalogRecord)(unsafe.Pointer(&recordBytes[0]))
 }
 
@@ -403,7 +414,7 @@ func castMemToRecordUnchecked(recordBytes []byte) *catalogRecord {
 // Time: O(1).
 // Space: O(1); the result points into recordBytes.
 // Syscalls: none
-func castMemToRecord(recordBytes []byte) (*catalogRecord, error) {
+func castMemToRecord(recordBytes []byte) (record *catalogRecord, castError error) {
 	if len(recordBytes) < catalogRecordSize {
 		return nil, errCatalogRecordTooShort
 	}
@@ -421,7 +432,7 @@ func castMemToRecord(recordBytes []byte) (*catalogRecord, error) {
 // Time: O(1).
 // Space: O(1).
 // Syscalls: none
-func validateCatalogRecord(previousChecksum uint32, record *catalogRecord) bool {
+func validateCatalogRecord(previousChecksum uint32, record *catalogRecord) (isValid bool) {
 	if record.recordType != catalogRecordTypeAdd || record.replicaCount < 1 || record.replicaCount > catalogMaxNodeCount || record.flags != 0 {
 		return false
 	}
@@ -436,7 +447,7 @@ func validateCatalogRecord(previousChecksum uint32, record *catalogRecord) bool 
 // Time: O(1) besides the kernel's path lookup.
 // Space: O(1).
 // Syscalls: openat2, or openat as the fallback
-func openWithFallback(directoryFD int, path string, openHow *unix.OpenHow, fallbackFlags int) (int, error) {
+func openWithFallback(directoryFD int, path string, openHow *unix.OpenHow, fallbackFlags int) (resultFD int, resultError error) {
 	openedFD := -1
 	if kernelSupportsOpenat2() {
 		openError := retryInterrupted(func() error {
@@ -463,7 +474,7 @@ func openWithFallback(directoryFD int, path string, openHow *unix.OpenHow, fallb
 // Time: O(1) besides the kernel's path lookup.
 // Space: O(1).
 // Syscalls: openat2, or openat as the fallback
-func openCatalogParentDir(dataDirectoryPath string) (int, error) {
+func openCatalogParentDir(dataDirectoryPath string) (directoryFD int, openError error) {
 	directoryHow := unix.OpenHow{
 		Flags:   unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC,
 		Resolve: unix.RESOLVE_NO_MAGICLINKS,
@@ -479,7 +490,7 @@ func openCatalogParentDir(dataDirectoryPath string) (int, error) {
 // Time: O(1).
 // Space: O(1).
 // Syscalls: openat2, or openat as the fallback
-func openCatalog(directoryFD int) (int, error) {
+func openCatalog(directoryFD int) (fileFD int, openError error) {
 	fileHow := unix.OpenHow{
 		Flags:   unix.O_RDWR | unix.O_CREAT | unix.O_CLOEXEC,
 		Mode:    catalogFilePermissions,
@@ -495,7 +506,7 @@ func openCatalog(directoryFD int) (int, error) {
 // Time: O(1) calls; the duration depends on the disk.
 // Space: O(1).
 // Syscalls: fsync
-func syncFD(fileFD int) error {
+func syncFD(fileFD int) (syncError error) {
 	return retryInterrupted(func() error { return unix.Fsync(fileFD) })
 }
 
@@ -506,7 +517,7 @@ func syncFD(fileFD int) error {
 // Time: O(1) calls; the duration depends on the filesystem.
 // Space: O(1).
 // Syscalls: fallocate, or ftruncate as the fallback
-func growCatalogFile(fileFD int, newSize uint64) error {
+func growCatalogFile(fileFD int, newSize uint64) (resultError error) {
 	growError := retryInterrupted(func() error { return unix.Fallocate(fileFD, 0, 0, int64(newSize)) })
 	if errors.Is(growError, unix.EOPNOTSUPP) {
 		return retryInterrupted(func() error { return unix.Ftruncate(fileFD, int64(newSize)) })
@@ -522,7 +533,7 @@ func growCatalogFile(fileFD int, newSize uint64) error {
 // Time: O(1).
 // Space: O(1).
 // Syscalls: pread64, unless the file is shorter than 64 bytes
-func catalogFileNeedsHeader(fileFD int, fileSize int64) (bool, error) {
+func catalogFileNeedsHeader(fileFD int, fileSize int64) (needsHeader bool, checkError error) {
 	if fileSize < catalogHeaderSize {
 		return true, nil
 	}
@@ -548,7 +559,7 @@ func catalogFileNeedsHeader(fileFD int, fileSize int64) (bool, error) {
 // Time: O(1).
 // Space: O(1).
 // Syscalls: getrandom, pwrite64, fsync
-func writeNewCatalogHeader(fileFD int) error {
+func writeNewCatalogHeader(fileFD int) (resultError error) {
 	header, headerError := newCatalogHeader()
 	if headerError != nil {
 		return headerError
@@ -579,7 +590,7 @@ func writeNewCatalogHeader(fileFD int) error {
 // Space: O(1).
 // Syscalls: fstat, pread64; for a new file also getrandom, pwrite64,
 // fsync on the file and on the directory; fallocate when the file is small
-func prepareCatalogFile(fileFD, directoryFD int) (uint64, error) {
+func prepareCatalogFile(fileFD, directoryFD int) (preparedSize uint64, prepareError error) {
 	var fileStatus unix.Stat_t
 	if statError := retryInterrupted(func() error { return unix.Fstat(fileFD, &fileStatus) }); statError != nil {
 		return 0, statError
@@ -618,7 +629,7 @@ func prepareCatalogFile(fileFD, directoryFD int) (uint64, error) {
 // Time: O(1); no page is read until it is touched.
 // Space: O(1) memory; 1 GiB of address space.
 // Syscalls: mmap
-func mmapCatalogFDUnchecked(fileFD int) ([]byte, error) {
+func mmapCatalogFDUnchecked(fileFD int) (mapping []byte, mapError error) {
 	return unix.Mmap(fileFD, 0, catalogMmapSize, unix.PROT_READ, unix.MAP_SHARED)
 }
 
@@ -629,7 +640,7 @@ func mmapCatalogFDUnchecked(fileFD int) ([]byte, error) {
 // Time: O(1).
 // Space: O(1).
 // Syscalls: munmap
-func munmapCatalogUnchecked(mapping []byte) error {
+func munmapCatalogUnchecked(mapping []byte) (unmapError error) {
 	return unix.Munmap(mapping)
 }
 
@@ -708,7 +719,7 @@ func parseCatalog(mapping []byte, fileSize uint64) (recordCount uint64, lastChec
 // Time: O(n) for n records.
 // Space: O(1); the view points into the mapping.
 // Syscalls: none; touching the mapping can cause page faults
-func newCatalogView(mapping []byte, fileSize uint64) (*catalogView, error) {
+func newCatalogView(mapping []byte, fileSize uint64) (scannedView *catalogView, scanError error) {
 	recordCount, lastChecksum, parseError := parseCatalog(mapping, fileSize)
 	if parseError != nil {
 		return nil, parseError
@@ -740,6 +751,9 @@ type catalog struct {
 	view catalogView
 	// recordIndexByID gives the position in view.records of each record id.
 	recordIndexByID map[uint64]uint32
+	// pendingRecordIDs is the set of ids with an ADD in progress: reserved
+	// but neither committed nor aborted yet.
+	pendingRecordIDs map[uint64]struct{}
 	// syncFailed is set once an fsync fails; every later append is refused.
 	syncFailed bool
 }
@@ -750,12 +764,19 @@ type catalog struct {
 // Time: O(n) for n records.
 // Space: O(n) for the index.
 // Syscalls: none
-func newCatalog(fileFD int, fileSize uint64, mapping []byte, view catalogView) *catalog {
+func newCatalog(fileFD int, fileSize uint64, mapping []byte, view catalogView) (builtCatalog *catalog) {
 	recordIndexByID := make(map[uint64]uint32, len(view.records))
 	for recordIndex := range view.records {
 		recordIndexByID[view.records[recordIndex].recordID] = uint32(recordIndex)
 	}
-	return &catalog{fileFD: fileFD, fileSize: fileSize, mapping: mapping, view: view, recordIndexByID: recordIndexByID}
+	return &catalog{
+		fileFD:           fileFD,
+		fileSize:         fileSize,
+		mapping:          mapping,
+		view:             view,
+		recordIndexByID:  recordIndexByID,
+		pendingRecordIDs: make(map[uint64]struct{}),
+	}
 }
 
 // makeRoomLocked grows the file by one step when the record that ends at
@@ -765,7 +786,7 @@ func newCatalog(fileFD int, fileSize uint64, mapping []byte, view catalogView) *
 // Time: O(1).
 // Space: O(1).
 // Syscalls: fallocate or ftruncate, only when the file must grow
-func (openedCatalog *catalog) makeRoomLocked(recordEnd uint64) error {
+func (openedCatalog *catalog) makeRoomLocked(recordEnd uint64) (roomError error) {
 	if recordEnd <= openedCatalog.fileSize {
 		return nil
 	}
@@ -788,7 +809,7 @@ func (openedCatalog *catalog) makeRoomLocked(recordEnd uint64) error {
 // Time: O(1) calls; the duration depends on the disk.
 // Space: O(1).
 // Syscalls: pwrite64, fsync
-func (openedCatalog *catalog) writeRecordLocked(record *catalogRecord, writeOffset uint64) error {
+func (openedCatalog *catalog) writeRecordLocked(record *catalogRecord, writeOffset uint64) (resultError error) {
 	var writtenCount int
 	writeError := retryInterrupted(func() error {
 		var callError error
@@ -808,31 +829,30 @@ func (openedCatalog *catalog) writeRecordLocked(record *catalogRecord, writeOffs
 	return nil
 }
 
-// appendRecord adds the record of a successful ADD to katalog.log and
-// returns only after it is on disk, so the caller may then answer OK.
-// nodeIDs are the 1 to 4 nodes that confirmed the write. It returns
-// errCatalogRecordReplicaCount for another number of nodes, ErrVar when
-// the id is already in the catalog, and errCatalogSyncFailed after an
-// earlier fsync failure. The memory state changes only after the fsync
-// succeeded, so on any error the catalog is exactly as it was.
+// appendRecordLocked adds the record of a successful ADD to katalog.log
+// and returns only after it is on disk. nodeIDs are the 1 to 4 nodes that
+// confirmed the write. It returns errCatalogRecordReplicaCount for another
+// number of nodes, ErrVar when the id is already in the catalog, and
+// errCatalogSyncFailed after an earlier fsync failure. The memory state
+// changes only after the fsync succeeded, so on any error the records and
+// the index are exactly as they were. The caller must hold the mutex for
+// writing.
 // Author: TASK-4
 // Time: O(1) besides the fsync.
 // Space: O(1); one more entry in the index.
 // Syscalls: pwrite64, fsync; fallocate once per 32768 records
-func (openedCatalog *catalog) appendRecord(recordID uint64, nodeIDs []uint32) error {
+func (openedCatalog *catalog) appendRecordLocked(recordID uint64, nodeIDs []uint32) (appendError error) {
 	if len(nodeIDs) < 1 || len(nodeIDs) > catalogMaxNodeCount {
 		return errCatalogRecordReplicaCount
 	}
-	var recordNodeIDs [catalogMaxNodeCount]uint32
-	copy(recordNodeIDs[:], nodeIDs)
-	openedCatalog.mutex.Lock()
-	defer openedCatalog.mutex.Unlock()
 	if openedCatalog.syncFailed {
 		return errCatalogSyncFailed
 	}
 	if _, alreadyStored := openedCatalog.recordIndexByID[recordID]; alreadyStored {
 		return ErrVar
 	}
+	var recordNodeIDs [catalogMaxNodeCount]uint32
+	copy(recordNodeIDs[:], nodeIDs)
 	recordCount := uint64(len(openedCatalog.view.records))
 	writeOffset := catalogHeaderSize + recordCount*catalogRecordSize
 	if roomError := openedCatalog.makeRoomLocked(writeOffset + catalogRecordSize); roomError != nil {
@@ -850,4 +870,217 @@ func (openedCatalog *catalog) appendRecord(recordID uint64, nodeIDs []uint32) er
 	openedCatalog.view.lastChecksum = record.chainedCrc32c
 	openedCatalog.recordIndexByID[recordID] = uint32(recordCount)
 	return nil
+}
+
+// appendRecord takes the mutex and calls appendRecordLocked. It does not
+// look at reservations; an ADD goes through reserve and commit instead.
+// Author: TASK-4
+// Time: O(1) besides the fsync.
+// Space: O(1); one more entry in the index.
+// Syscalls: pwrite64, fsync; fallocate once per 32768 records
+func (openedCatalog *catalog) appendRecord(recordID uint64, nodeIDs []uint32) (appendError error) {
+	openedCatalog.mutex.Lock()
+	defer openedCatalog.mutex.Unlock()
+	if openedCatalog.fileFD < 0 {
+		return errCatalogClosed
+	}
+	return openedCatalog.appendRecordLocked(recordID, nodeIDs)
+}
+
+// zeroCatalogTail erases whatever lies between the last valid record and
+// the end of the file. A crash in the middle of a write can leave bytes
+// there. They never got OK, but one of them could validate again later if
+// a retried ADD happened to rewrite the identical record just before it,
+// so they are overwritten with zeros and synced. A clean tail costs no
+// system call. It must run before the catalog is shared, so it takes no
+// lock.
+// Author: TASK-4
+// Time: O(t) for t bytes after the last record, at most one growth step
+// unless the file was damaged.
+// Space: O(d) for d bytes up to the last leftover byte; 0 for a clean tail.
+// Syscalls: none for a clean tail; otherwise pwrite64 and fsync
+func zeroCatalogTail(fileFD int, mapping []byte, fileSize, recordCount uint64) (resultError error) {
+	tailStart := catalogHeaderSize + recordCount*catalogRecordSize
+	fileTail := mapping[tailStart:fileSize]
+	leftoverLength := len(fileTail)
+	for leftoverLength > 0 && fileTail[leftoverLength-1] == 0 {
+		leftoverLength--
+	}
+	if leftoverLength == 0 {
+		return nil
+	}
+	var writtenCount int
+	writeError := retryInterrupted(func() error {
+		var callError error
+		writtenCount, callError = unix.Pwrite(fileFD, make([]byte, leftoverLength), int64(tailStart))
+		return callError
+	})
+	if writeError != nil {
+		return writeError
+	}
+	if writtenCount != leftoverLength {
+		return errCatalogTailWriteShort
+	}
+	return syncFD(fileFD)
+}
+
+// openCatalogAt opens or creates katalog.log in the data directory, scans
+// it, erases leftovers of an interrupted write, and returns the catalog
+// ready for use. It fails with errCatalogHeaderInvalid, leaving the file
+// untouched, when the header is damaged. On an error nothing stays open.
+// Author: TASK-4
+// Time: O(n) for n records.
+// Space: O(n) for the index; 1 GiB of address space for the mapping.
+// Syscalls: those of openCatalogFiles; pwrite64 and fsync when leftovers
+// are erased; munmap and close on an error
+func openCatalogAt(dataDirectoryPath string) (openedCatalog *catalog, resultError error) {
+	fileFD, fileSize, mapping, openError := openCatalogFiles(dataDirectoryPath)
+	if openError != nil {
+		return nil, openError
+	}
+	defer func() {
+		if resultError != nil {
+			_ = munmapCatalogUnchecked(mapping)
+			_ = unix.Close(fileFD)
+		}
+	}()
+	view, viewError := newCatalogView(mapping, fileSize)
+	if viewError != nil {
+		return nil, viewError
+	}
+	if tailError := zeroCatalogTail(fileFD, mapping, fileSize, uint64(len(view.records))); tailError != nil {
+		return nil, tailError
+	}
+	return newCatalog(fileFD, fileSize, mapping, *view), nil
+}
+
+// reserve is the first step of an ADD. It returns ErrVar when the id is
+// already in the catalog or another ADD for it is in progress; otherwise
+// it marks the id as in progress and returns nil. Of several simultaneous
+// calls for one id exactly one gets nil. Every successful reserve must be
+// followed by exactly one commit or abort, or the id stays blocked.
+// Author: TASK-4
+// Time: O(1).
+// Space: O(1); one entry in the pending set.
+// Syscalls: none
+func (openedCatalog *catalog) reserve(recordID uint64) (reserveError error) {
+	openedCatalog.mutex.Lock()
+	defer openedCatalog.mutex.Unlock()
+	if openedCatalog.fileFD < 0 {
+		return errCatalogClosed
+	}
+	if _, alreadyStored := openedCatalog.recordIndexByID[recordID]; alreadyStored {
+		return ErrVar
+	}
+	if _, alreadyPending := openedCatalog.pendingRecordIDs[recordID]; alreadyPending {
+		return ErrVar
+	}
+	openedCatalog.pendingRecordIDs[recordID] = struct{}{}
+	return nil
+}
+
+// abort ends a reservation without storing anything, for an ADD that could
+// not collect enough confirmations; the id may be reserved again
+// afterwards. It returns errCatalogRecordNotReserved when the id has no
+// reservation.
+// Author: TASK-4
+// Time: O(1).
+// Space: O(1).
+// Syscalls: none
+func (openedCatalog *catalog) abort(recordID uint64) (abortError error) {
+	openedCatalog.mutex.Lock()
+	defer openedCatalog.mutex.Unlock()
+	if _, isPending := openedCatalog.pendingRecordIDs[recordID]; !isPending {
+		return errCatalogRecordNotReserved
+	}
+	delete(openedCatalog.pendingRecordIDs, recordID)
+	return nil
+}
+
+// commit is the last step of an ADD: it ends the reservation and stores
+// the record durably, so the caller may answer OK once it returns nil.
+// nodeIDs are the nodes that confirmed the write. The reservation ends
+// whether or not the record could be stored, so the caller must not call
+// abort afterwards. It returns errCatalogRecordNotReserved when the id has
+// no reservation, and otherwise the result of appendRecordLocked.
+// Author: TASK-4
+// Time: O(1) besides the fsync.
+// Space: O(1).
+// Syscalls: pwrite64, fsync; fallocate once per 32768 records
+func (openedCatalog *catalog) commit(recordID uint64, nodeIDs []uint32) (commitError error) {
+	openedCatalog.mutex.Lock()
+	defer openedCatalog.mutex.Unlock()
+	if _, isPending := openedCatalog.pendingRecordIDs[recordID]; !isPending {
+		return errCatalogRecordNotReserved
+	}
+	delete(openedCatalog.pendingRecordIDs, recordID)
+	return openedCatalog.appendRecordLocked(recordID, nodeIDs)
+}
+
+// lookup returns the nodes that hold the record, as a copy the caller may
+// change, and whether the id is in the catalog. An id that is only
+// reserved is not found. On a closed catalog nothing is found.
+// Author: TASK-4
+// Time: O(1).
+// Space: O(1); a copy of at most four node ids.
+// Syscalls: none; touching the mapping can cause a page fault
+func (openedCatalog *catalog) lookup(recordID uint64) (nodeIDs []uint32, found bool) {
+	openedCatalog.mutex.RLock()
+	defer openedCatalog.mutex.RUnlock()
+	recordIndex, isStored := openedCatalog.recordIndexByID[recordID]
+	if !isStored {
+		return nil, false
+	}
+	record := &openedCatalog.view.records[recordIndex]
+	return append([]uint32(nil), record.nodeIDs[:record.replicaCount]...), true
+}
+
+// count returns how many records the catalog holds; reserved ids are not
+// counted. A closed catalog holds none.
+// Author: TASK-4
+// Time: O(1).
+// Space: O(1).
+// Syscalls: none
+func (openedCatalog *catalog) count() (recordCount uint64) {
+	openedCatalog.mutex.RLock()
+	defer openedCatalog.mutex.RUnlock()
+	return uint64(len(openedCatalog.view.records))
+}
+
+// clearLocked resets every field to the closed state, so that nothing
+// points at the removed mapping or at a descriptor number the kernel may
+// hand out again. The caller must hold the mutex for writing.
+// Author: TASK-4
+// Time: O(1).
+// Space: O(1).
+// Syscalls: none
+func (openedCatalog *catalog) clearLocked() {
+	openedCatalog.view = catalogView{}
+	openedCatalog.fileFD = -1
+	openedCatalog.fileSize = 0
+	openedCatalog.syncFailed = false
+	openedCatalog.mapping = nil
+	openedCatalog.recordIndexByID = nil
+	openedCatalog.pendingRecordIDs = nil
+}
+
+// close removes the mapping and closes the file, after waiting for every
+// running lookup and append to finish. Afterwards lookup finds nothing,
+// count is 0, and reserve and appendRecord return errCatalogClosed. A
+// second close does nothing and returns nil. The error joins the munmap
+// and the close error; it is nil when both succeeded.
+// Author: TASK-4
+// Time: O(1).
+// Space: O(1).
+// Syscalls: munmap, close
+func (openedCatalog *catalog) close() (closeError error) {
+	openedCatalog.mutex.Lock()
+	defer openedCatalog.mutex.Unlock()
+	if openedCatalog.fileFD < 0 {
+		return nil
+	}
+	unmapError := munmapCatalogUnchecked(openedCatalog.mapping)
+	descriptorError := unix.Close(openedCatalog.fileFD)
+	openedCatalog.clearLocked()
+	return errors.Join(unmapError, descriptorError)
 }
