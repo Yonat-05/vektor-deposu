@@ -49,7 +49,7 @@ git tag v1.0 && git push origin v1.0      # teslim
 | Ölçüm ve test araçları (`yuk`, `onbellek`, `strace-dugum.sh`) | `cmd/yuk`, `cmd/onbellek`, `scripts/strace-dugum.sh` | hazır |
 | **Görev A:** sistem çağrılarıyla diske yazma | `dugum/disk.go` | **★ sizin** |
 | **Görev B:** shard koordinasyonu, katalog | `koordinator/yerlesim.go` | **★ sizin** |
-| Çökme testi scripti | `scripts/cokme-testi.sh` | **★ sizin** |
+| Çökme testi scripti | `scripts/cokme-testi.sh` | yazıldı, bkz. [bölüm 9](#9-crash-test-scriptscokme-testish) |
 | Geçici yerine-koyucular | `dugum/bellek.go`, `koordinator/basit_yerlesim.go` | hazır, sonra kullanılmayacak |
 
 ## 1. Gereksinimler
@@ -287,3 +287,92 @@ protoc --go_out=. --go_opt=module=vektordeposu --go-grpc_out=. --go-grpc_opt=mod
 ```
 
 Değişikliğin gerekçesi README'nize yazılmalıdır.
+
+## 9. Crash test (`scripts/cokme-testi.sh`)
+
+The crash test runs scenarios T2 and T3 of the assignment
+([section 7](odev/ODEV-METNI.md)) and prints `GECTI` (passed) or `KALDI`
+(failed) for each. It starts its own cluster without Docker: one coordinator
+and the nodes as plain processes, with the fake embedder. It needs Go and
+bash, and nothing else.
+
+```bash
+bash scripts/cokme-testi.sh                        # 5 nodes, 10000 records, in memory
+bash scripts/cokme-testi.sh 5 32 2000 120 disk     # DiskDepo, fewer records, longer time limit
+YERLESIM=shard KOPYA=2 bash scripts/cokme-testi.sh # with ShardYerlesim and 2 copies
+bash scripts/cokme-testi.sh --help
+```
+
+### Arguments
+
+All five are optional and are given in this order.
+
+| Argument | Default | Meaning |
+|---|---|---|
+| `nodes` | `5` | Number of storage nodes to start (at least 2) |
+| `text-len` | `32` | Length in characters of each stored text (at least 16) |
+| `freq` | `10000` | How many records are added and read back with GET (at least 20) |
+| `time` | `60` | Time limit in seconds for each step: a load, a read-back, a node being marked `CANLI` or `OLU` |
+| `location` | `memory` | Where the nodes keep the records: `memory` (`BellekDepo`) or `disk` (`DiskDepo`) |
+
+The placement and the copy count are not arguments. They come from
+`kume.conf`, and an environment variable of the same name overrides the file
+(`YERLESIM=shard`, `KOPYA=2`).
+
+### What each scenario does
+
+**T2: a node dies after the load.**
+
+1. Start a fresh cluster and add `freq` records. Every ADD must answer `OK`.
+2. Send 20 fixed `ASK 10` queries and keep the results.
+3. `kill -9` one random node and wait until the coordinator marks it `OLU`.
+4. GET every record. Each reply must be the stored text.
+5. Send the same 20 queries again. The results must be the same as in step 2.
+
+**T3: a node dies during the load.**
+
+1. Start a fresh cluster and start adding `freq` records.
+2. At a random point between 20% and 80% of the load, `kill -9` one random
+   node. Some ADDs may fail from here on; that is allowed.
+3. When the coordinator has marked the node `OLU`, start it again with the
+   same name and data folder, and wait until all nodes are `CANLI`.
+4. GET every record whose ADD answered `OK`. Each reply must be the stored
+   text.
+
+### Output
+
+One line per scenario. A `KALDI` line says why, with up to 10 of the ids that
+could not be read:
+
+```
+T2 (kill -9 one node, 10000 GET + 20 ASK): GECTI
+T3 (kill -9 under ADD load, then restart): KALDI  (3 of the 9055 ids that got OK are not readable after dugum-3 was killed at ADD 5269: 4411 4412 4415)
+```
+
+| Exit status | Meaning |
+|---|---|
+| 0 | Both scenarios passed |
+| 1 | At least one scenario printed `KALDI` |
+| 2 | The test could not run: bad arguments, the build failed, the cluster did not start, or port 7200 is in use |
+
+### Good to know
+
+- **It does not touch your own cluster.** It uses ports 7200, 7201 and 7211
+  upwards, and the folder `veri/cokme-testi`, which it deletes and recreates
+  for every scenario. A cluster started with `scripts/yerel-kume.sh` (ports
+  7000, 7001, 7101 upwards) can keep running.
+- **After a `KALDI`, the evidence is in `veri/cokme-testi`**: the commands
+  sent (`add.txt`, `get.txt`), the replies (`add-replies.txt`,
+  `get-replies.txt`), the expected replies (`expected.txt`), the ASK results
+  before and after the kill, and one log per process.
+- **`disk` is much slower than `memory`**, because every record is synced to
+  the disk before its `OK`. Use fewer records or a longer time limit.
+- **The script sends one command at a time and waits for its reply.** The
+  coordinator holds replies back while more commands are queued on the same
+  connection, so sending a whole file at once would deliver each `OK` long
+  after its ADD was done, and T3 could not tell which ADDs were confirmed
+  before the kill.
+- **With the template's `BasitYerlesim` both scenarios print `KALDI`**, which
+  is correct: it keeps one copy of each record, so the records on the killed
+  node are gone. T2 and T3 are expected to pass with `YERLESIM=shard` and
+  `KOPYA=2`.
