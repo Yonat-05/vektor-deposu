@@ -35,7 +35,6 @@ koordinator/uretici.go
 koordinator/yerlesim.go
 kume.conf
 proto/kume.proto
-scripts/cokme-testi.sh
 scripts/dil-modeli.sh
 scripts/kume-makinesi.sh
 scripts/sor.sh
