@@ -3,17 +3,21 @@
 // Purpose: DiskDepo, the durable Depo of a storage node (assignment section
 //   5). Every record is appended to metin.dat and fsynced, then appended to
 //   vektor.dat and fsynced; only after both fsyncs does Kaydet publish the
-//   record to Getir, Ara and Sayi and return nil. On open, metin.dat is
-//   scanned to rebuild the id -> offset index. File formats (little-endian):
+//   record to Getir, Ara and Sayi and return nil. On open, both files are
+//   scanned side by side to rebuild the id -> offset index; at the first
+//   damaged or mismatched record both are truncated, so record i of
+//   metin.dat and record i of vektor.dat always have the same id.
+//   File formats (little-endian):
 //     metin.dat   [id uint64][length uint32][crc32 uint32][text bytes]
 //     vektor.dat  [id uint64][384 x float32]   (1544 bytes per record)
 // Imports:
-//   - bufio: Reader for the sequential scan of metin.dat
+//   - bufio: Reader for the sequential scan of both files
 //   - encoding/binary: LittleEndian to encode and decode record fields
-//   - errors: New and Join for error values
+//   - errors: New, Is and Join for error values
 //   - fmt: Errorf for wrapped errors
 //   - hash/crc32: ChecksumIEEE for the text checksum
-//   - io: ReadFull and NewSectionReader for reading records
+//   - io: ReadFull, Reader and NewSectionReader for reading records
+//   - log: Printf to report what crash recovery cut
 //   - math: MaxUint32 to bound the text length
 //   - os: OpenFile, Open and File methods (Write, Sync, ReadAt, Truncate, Stat, Close)
 //   - path/filepath: Join for the data file paths
@@ -38,6 +42,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"log"
 	"math"
 	"os"
 	"path/filepath"
@@ -64,10 +69,12 @@ const (
 var ErrClosed = errors.New("disk store is closed")
 
 // Errors for records that cannot be stored or files that cannot be read.
-// errTornRecord: the last metin.dat record is incomplete.
+// The first four mean damaged data, which recovery cuts (see isDamage).
+// errTornRecord: a metin.dat record is incomplete.
 // errChecksumMismatch: a text does not match its crc32.
 // errDuplicateID: an id appears twice in metin.dat.
-// errFilesDisagree: vektor.dat does not hold one record per text record.
+// errFilesDisagree: a text has no complete vector record with the same id,
+// or vektor.dat has more records than metin.dat.
 // errTextTooLong: the text does not fit the uint32 length field.
 // Author: TASK-1
 var (
@@ -129,14 +136,14 @@ type DiskDepo struct {
 }
 
 // AcDiskDepo opens (or creates) metin.dat and vektor.dat in directory,
-// rebuilds the id -> offset index from metin.dat and checks that vektor.dat
-// holds exactly one record per text record. The directory is fsynced so
-// that newly created files survive a crash. Crash recovery (truncating a
-// torn tail) is not done yet: a damaged file makes AcDiskDepo fail.
+// recovers from a crash (see recoverRecords) and rebuilds the id -> offset
+// index. The directory is fsynced so that newly created files survive a
+// power loss. It fails only on I/O errors, not on damaged records.
 // Author: TASK-1
-// Time: O(s) for s bytes in metin.dat (one sequential read).
+// Time: O(s) for s bytes in both files (one sequential read), plus three
+// fsyncs.
 // Space: O(r) for r records in the index.
-// Syscalls: openat, fstat, pread64, fsync, close
+// Syscalls: openat, fstat, pread64, ftruncate, fsync, close
 func AcDiskDepo(directory string) (*DiskDepo, error) {
 	textFile, err := openDataFile(directory, textFileName)
 	if err != nil {
@@ -152,7 +159,7 @@ func AcDiskDepo(directory string) (*DiskDepo, error) {
 		vectorFile:     vectorFile,
 		textOffsetByID: map[uint64]int64{},
 	}
-	openErr := store.loadExistingRecords()
+	openErr := store.recoverRecords()
 	if openErr == nil {
 		openErr = syncDirectory(directory)
 	}
@@ -191,14 +198,25 @@ func syncDirectory(directory string) error {
 	return errors.Join(syncErr, directoryHandle.Close())
 }
 
-// loadExistingRecords indexes every record of metin.dat and checks that
-// vektor.dat has exactly one 1544-byte record per text record. It runs
-// before the store is shared, so it takes no lock.
+// recoverRecords makes both files consistent after a crash and indexes
+// their records. It keeps the longest prefix in which record i of metin.dat
+// and record i of vektor.dat are both valid and have the same id, and
+// truncates the rest of both files. A text without its vector is cut too:
+// if it stayed in the index, a coordinator retry would get nil although the
+// vector was never written. Cutting loses no confirmed record after a
+// kill -9, because Kaydet returns nil only when both records are complete.
+// A read error is returned without touching the files, so a disk problem
+// cannot delete valid records. Both files are fsynced even when nothing is
+// cut: a record may be complete in the page cache but not yet on disk, and
+// a retry of its id returns nil without writing. A crash between the two
+// truncations is harmless, because the next open finds the same prefix. It
+// runs before the store is shared, so it takes no lock itself.
 // Author: TASK-1
-// Time: O(s) for s bytes in metin.dat.
+// Time: O(s) for s bytes in both files, plus two fsyncs.
 // Space: O(r) for r records in the index.
-// Syscalls: fstat, pread64
-func (store *DiskDepo) loadExistingRecords() error {
+// Syscalls: fstat, fstat, pread64, ftruncate, fsync, ftruncate, fsync
+// (ftruncate only on damage)
+func (store *DiskDepo) recoverRecords() error {
 	textFileInfo, err := store.textFile.Stat()
 	if err != nil {
 		return fmt.Errorf("stat %s: %w", textFileName, err)
@@ -207,77 +225,141 @@ func (store *DiskDepo) loadExistingRecords() error {
 	if err != nil {
 		return fmt.Errorf("stat %s: %w", vectorFileName, err)
 	}
-	recordCount, err := store.indexTextFile(textFileInfo.Size())
-	if err != nil {
-		return err
+	foundTextSize := textFileInfo.Size()
+	foundVectorSize := vectorFileInfo.Size()
+	scanErr := store.indexMatchingRecords(foundTextSize, foundVectorSize)
+	if scanErr != nil && !isDamage(scanErr) {
+		return scanErr
 	}
-	expectedVectorFileSize := int64(recordCount) * vectorRecordSize
-	if vectorFileInfo.Size() != expectedVectorFileSize {
-		return fmt.Errorf("%s has %d bytes but %d text records need %d: %w",
-			vectorFileName, vectorFileInfo.Size(), recordCount, expectedVectorFileSize, errFilesDisagree)
+	if err := truncateAndSync(store.textFile, foundTextSize, store.textFileSize); err != nil {
+		return fmt.Errorf("recover %s: %w", textFileName, err)
 	}
-	store.textFileSize = textFileInfo.Size()
-	store.vectorFileSize = expectedVectorFileSize
-	store.publishedCount = recordCount
+	if err := truncateAndSync(store.vectorFile, foundVectorSize, store.vectorFileSize); err != nil {
+		return fmt.Errorf("recover %s: %w", vectorFileName, err)
+	}
+	if scanErr != nil {
+		log.Printf("recovery: kept %d records, cut %d bytes from %s and %d bytes from %s: %v",
+			store.publishedCount,
+			foundTextSize-store.textFileSize, textFileName,
+			foundVectorSize-store.vectorFileSize, vectorFileName,
+			scanErr)
+	}
 	return nil
 }
 
-// indexTextFile reads metin.dat from the start and adds every record to
-// textOffsetByID. It returns the number of records, or an error at the
-// first incomplete or corrupt record.
+// indexMatchingRecords reads both files from the start, one text record and
+// one vector record at a time, and publishes every pair that is valid and
+// has the same id. It stops at the first problem and returns it; the fields
+// textFileSize and vectorFileSize then mark the end of the valid prefix. A
+// record is published only after its vector was checked, so a text without
+// a vector never enters the index. textSize and vectorSize are the sizes of
+// the files on disk.
 // Author: TASK-1
-// Time: O(s) for s = textFileSize bytes.
-// Space: O(r) for r records, plus a 1 MiB read buffer.
+// Time: O(s) for s = textSize + vectorSize bytes.
+// Space: O(r) for r records, plus two 1 MiB read buffers.
 // Syscalls: pread64
-func (store *DiskDepo) indexTextFile(textFileSize int64) (int, error) {
-	textReader := bufio.NewReaderSize(io.NewSectionReader(store.textFile, 0, textFileSize), 1<<20)
-	recordOffset := int64(0)
-	recordCount := 0
-	for recordOffset < textFileSize {
-		recordSize, err := store.indexOneTextRecord(textReader, recordOffset, textFileSize-recordOffset)
+func (store *DiskDepo) indexMatchingRecords(textSize, vectorSize int64) error {
+	textReader := bufio.NewReaderSize(io.NewSectionReader(store.textFile, 0, textSize), 1<<20)
+	vectorReader := bufio.NewReaderSize(io.NewSectionReader(store.vectorFile, 0, vectorSize), 1<<20)
+	for store.textFileSize < textSize {
+		id, recordSize, err := readTextRecord(textReader, textSize-store.textFileSize)
 		if err != nil {
-			return 0, err
+			return fmt.Errorf("%s: record at offset %d: %w", textFileName, store.textFileSize, err)
 		}
-		recordOffset += recordSize
-		recordCount++
+		if _, alreadyIndexed := store.textOffsetByID[id]; alreadyIndexed {
+			return fmt.Errorf("%s: id %d at offset %d: %w", textFileName, id, store.textFileSize, errDuplicateID)
+		}
+		if err := checkVectorRecord(vectorReader, vectorSize-store.vectorFileSize, id); err != nil {
+			return fmt.Errorf("%s: record at offset %d: %w", vectorFileName, store.vectorFileSize, err)
+		}
+		store.publishRecord(id, recordSize)
 	}
-	return recordCount, nil
+	if store.vectorFileSize < vectorSize {
+		return fmt.Errorf("%s: no text for the record at offset %d: %w", vectorFileName, store.vectorFileSize, errFilesDisagree)
+	}
+	return nil
 }
 
-// indexOneTextRecord reads the record starting at recordOffset from
-// textReader, verifies that it is complete (remainingBytes is what is left
-// of the file) and that its crc32 matches, and adds it to textOffsetByID.
-// The length is checked against remainingBytes before the text is
-// allocated, so a corrupt length cannot cause a huge allocation. It
-// returns the size of the record in bytes.
+// readTextRecord reads the next metin.dat record from textReader, checks
+// that it is complete (remainingBytes is what is left of the file) and that
+// its crc32 matches, and returns its id and its size in bytes. The length is
+// checked against remainingBytes before the text is allocated, so a corrupt
+// length cannot cause a huge allocation.
 // Author: TASK-1
 // Time: O(n) for a text of n bytes.
 // Space: O(n).
 // Syscalls: none (reads come from the buffered reader)
-func (store *DiskDepo) indexOneTextRecord(textReader io.Reader, recordOffset, remainingBytes int64) (int64, error) {
+func readTextRecord(textReader io.Reader, remainingBytes int64) (uint64, int64, error) {
 	if remainingBytes < textHeaderSize {
-		return 0, fmt.Errorf("%s: partial header at offset %d: %w", textFileName, recordOffset, errTornRecord)
+		return 0, 0, errTornRecord
 	}
 	header := make([]byte, textHeaderSize)
 	if _, err := io.ReadFull(textReader, header); err != nil {
-		return 0, fmt.Errorf("%s: read header at offset %d: %w", textFileName, recordOffset, err)
+		return 0, 0, err
 	}
 	id, textLength, checksum := decodeTextHeader(header)
 	if int64(textLength) > remainingBytes-textHeaderSize {
-		return 0, fmt.Errorf("%s: partial text at offset %d: %w", textFileName, recordOffset, errTornRecord)
+		return 0, 0, errTornRecord
 	}
 	textBytes := make([]byte, textLength)
 	if _, err := io.ReadFull(textReader, textBytes); err != nil {
-		return 0, fmt.Errorf("%s: read text at offset %d: %w", textFileName, recordOffset, err)
+		return 0, 0, err
 	}
 	if crc32.ChecksumIEEE(textBytes) != checksum {
-		return 0, fmt.Errorf("%s: record at offset %d: %w", textFileName, recordOffset, errChecksumMismatch)
+		return 0, 0, errChecksumMismatch
 	}
-	if _, alreadyIndexed := store.textOffsetByID[id]; alreadyIndexed {
-		return 0, fmt.Errorf("%s: id %d at offset %d: %w", textFileName, id, recordOffset, errDuplicateID)
+	return id, textHeaderSize + int64(textLength), nil
+}
+
+// checkVectorRecord reads the next vektor.dat record from vectorReader and
+// returns errFilesDisagree unless it is complete (remainingBytes is what is
+// left of the file) and its id is wantID. The format has no checksum for
+// vectors, so the values themselves are not verified.
+// Author: TASK-1
+// Time: O(d) for d = vectorRecordSize.
+// Space: O(d).
+// Syscalls: none (reads come from the buffered reader)
+func checkVectorRecord(vectorReader io.Reader, remainingBytes int64, wantID uint64) error {
+	if remainingBytes < vectorRecordSize {
+		return errFilesDisagree
 	}
-	store.textOffsetByID[id] = recordOffset
-	return textHeaderSize + int64(textLength), nil
+	record := make([]byte, vectorRecordSize)
+	if _, err := io.ReadFull(vectorReader, record); err != nil {
+		return err
+	}
+	if binary.LittleEndian.Uint64(record[0:8]) != wantID {
+		return errFilesDisagree
+	}
+	return nil
+}
+
+// isDamage reports whether err means damaged data, which recovery may cut.
+// Every other error (for example a failed read) returns false, so the files
+// are not truncated when the cause is unknown.
+// Author: TASK-1
+// Time: O(1).
+// Space: O(1).
+// Syscalls: none
+func isDamage(err error) bool {
+	return errors.Is(err, errTornRecord) ||
+		errors.Is(err, errChecksumMismatch) ||
+		errors.Is(err, errDuplicateID) ||
+		errors.Is(err, errFilesDisagree)
+}
+
+// truncateAndSync cuts dataFile from foundSize to validSize bytes if it is
+// longer, and fsyncs it in every case.
+// Author: TASK-1
+// Time: O(1) plus one fsync.
+// Space: O(1).
+// Syscalls: ftruncate (only when cutting), fsync
+func truncateAndSync(dataFile *os.File, foundSize, validSize int64) error {
+	if foundSize > validSize {
+		if err := dataFile.Truncate(validSize); err != nil {
+			return err
+		}
+	}
+	return dataFile.Sync()
 }
 
 // Kaydet stores one record durably, in the order the assignment fixes:
@@ -371,7 +453,8 @@ func (store *DiskDepo) rollBackFailedWrite(writeErr error) error {
 
 // publishRecord makes a fully written record visible: it advances the file
 // sizes and, under stateLock, adds the index entry and increments
-// publishedCount together. The caller holds writeMutex.
+// publishedCount together. The caller holds writeMutex, or is recovery,
+// which runs before the store is shared.
 // Author: TASK-1
 // Time: O(1) amortized (one map insert).
 // Space: O(1) amortized.
