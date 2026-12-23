@@ -2,14 +2,17 @@
 // Author: TASK-1
 // Purpose: Tests for the DiskDepo write path: the exact byte layout of both
 //   files, save/close/reopen/read, idempotent saves (also concurrent),
-//   rejected inputs, ErrClosed after Kapat, damaged files on open, a fuzz
-//   target for the metin.dat scan, and a Kaydet benchmark (with fsync).
+//   rejected inputs, ErrClosed after Kapat, crash recovery of damaged
+//   files, a fuzz target for the recovery scan, and a Kaydet benchmark
+//   (with fsync).
 // Imports:
-//   - bytes: Equal to compare file contents
+//   - bytes: Equal, Clone and Buffer to compare files and capture the log
 //   - encoding/binary: LittleEndian to build the expected layout by hand
 //   - errors: Is to check returned error values
+//   - fmt: Sprintf for record texts
 //   - hash/crc32: ChecksumIEEE for the expected checksum
-//   - os: ReadFile, WriteFile, Stat, Truncate on the data files
+//   - log: SetOutput and Writer to capture the recovery message
+//   - os: ReadFile, WriteFile, OpenFile and Stat on the data files
 //   - path/filepath: Join for the data file paths
 //   - sync: WaitGroup for the concurrency tests
 //   - testing: T, B, F and TB
@@ -23,7 +26,9 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"hash/crc32"
+	"log"
 	"os"
 	"path/filepath"
 	"sync"
@@ -281,84 +286,261 @@ func TestMethodsAfterCloseReturnErrClosed(t *testing.T) {
 	}
 }
 
-// TestOpenRejectsDamagedFiles checks that, until crash recovery exists, a
-// damaged file makes AcDiskDepo fail with the matching error instead of
-// serving wrong data.
+// recordText returns the text the recovery tests store under id.
 // Author: TASK-1
-func TestOpenRejectsDamagedFiles(t *testing.T) {
-	damageCases := []struct {
-		caseName  string
-		fileName  string
-		damage    func(fileContent []byte) []byte
-		wantError error
-	}{
-		{"torn text tail", textFileName, func(fileContent []byte) []byte { return fileContent[:len(fileContent)-1] }, errTornRecord},
-		{"partial text header", textFileName, func(fileContent []byte) []byte { return append(fileContent, 1, 2, 3) }, errTornRecord},
-		{"flipped text byte", textFileName, func(fileContent []byte) []byte {
-			fileContent[len(fileContent)-1] ^= 0xFF
-			return fileContent
-		}, errChecksumMismatch},
-		{"torn vector tail", vectorFileName, func(fileContent []byte) []byte { return fileContent[:len(fileContent)-1] }, errFilesDisagree},
+// Time: O(1).
+// Space: O(1).
+// Syscalls: none
+func recordText(id uint64) string {
+	return fmt.Sprintf("text %d", id)
+}
+
+// encodeTestFiles returns the contents of metin.dat with one record per
+// entry of textIDs and of vektor.dat with one record per entry of vectorIDs.
+// Author: TASK-1
+// Time: O(r) for r records.
+// Space: O(r).
+// Syscalls: none
+func encodeTestFiles(textIDs, vectorIDs []uint64) ([]byte, []byte) {
+	var textContent, vectorContent []byte
+	for _, id := range textIDs {
+		textContent = append(textContent, encodeTextRecord(id, recordText(id))...)
 	}
-	for _, damageCase := range damageCases {
-		t.Run(damageCase.caseName, func(t *testing.T) {
+	for _, id := range vectorIDs {
+		vectorContent = append(vectorContent, encodeVectorRecord(id, testVector(int(id)))...)
+	}
+	return textContent, vectorContent
+}
+
+// writeTestFiles writes both data files into directory.
+// Author: TASK-1
+// Time: O(s) for s bytes.
+// Space: O(1).
+// Syscalls: openat, write, close
+func writeTestFiles(testRunner testing.TB, directory string, textContent, vectorContent []byte) {
+	testRunner.Helper()
+	if err := os.WriteFile(filepath.Join(directory, textFileName), textContent, 0o644); err != nil {
+		testRunner.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(directory, vectorFileName), vectorContent, 0o644); err != nil {
+		testRunner.Fatal(err)
+	}
+}
+
+// checkTestFiles fails the test unless both data files in directory have
+// exactly the wanted contents.
+// Author: TASK-1
+// Time: O(s) for s bytes.
+// Space: O(s).
+// Syscalls: openat, read, close
+func checkTestFiles(testRunner testing.TB, directory string, wantText, wantVector []byte) {
+	testRunner.Helper()
+	gotText, err := os.ReadFile(filepath.Join(directory, textFileName))
+	if err != nil {
+		testRunner.Fatal(err)
+	}
+	gotVector, err := os.ReadFile(filepath.Join(directory, vectorFileName))
+	if err != nil {
+		testRunner.Fatal(err)
+	}
+	if !bytes.Equal(gotText, wantText) || !bytes.Equal(gotVector, wantVector) {
+		testRunner.Errorf("files have %d and %d bytes or wrong content, want %d and %d",
+			len(gotText), len(gotVector), len(wantText), len(wantVector))
+	}
+}
+
+// captureLog redirects the standard logger to a buffer until the test ends.
+// Author: TASK-1
+// Time: O(1).
+// Space: O(1).
+// Syscalls: none
+func captureLog(testRunner testing.TB) *bytes.Buffer {
+	testRunner.Helper()
+	previousWriter := log.Writer()
+	logOutput := &bytes.Buffer{}
+	log.SetOutput(logOutput)
+	testRunner.Cleanup(func() { log.SetOutput(previousWriter) })
+	return logOutput
+}
+
+// flipByte returns a copy of content with the byte at position inverted.
+// Author: TASK-1
+// Time: O(s) for s bytes.
+// Space: O(s).
+// Syscalls: none
+func flipByte(content []byte, position int) []byte {
+	damaged := bytes.Clone(content)
+	damaged[position] ^= 0xFF
+	return damaged
+}
+
+// TestRecoveryKeepsValidPrefix opens files holding records 1, 2 and 3 with
+// different kinds of damage. The store must open, keep exactly the valid
+// prefix of both files, and log only when it cut something. All three
+// records are then saved again, like coordinator retries: the cut ones must
+// really reach both files, and the next open must find nothing to cut.
+// Author: TASK-1
+func TestRecoveryKeepsValidPrefix(t *testing.T) {
+	allIDs := []uint64{1, 2, 3}
+	textContent, vectorContent := encodeTestFiles(allIDs, allIDs)
+	textRecordSize := len(textContent) / len(allIDs)
+	duplicateText, duplicateVector := encodeTestFiles([]uint64{1, 2, 1}, []uint64{1, 2, 1})
+	_, mismatchedVector := encodeTestFiles(nil, []uint64{1, 9, 3})
+	_, extraVector := encodeTestFiles(nil, []uint64{1, 2, 3, 4})
+	recoveryCases := []struct {
+		caseName      string
+		textContent   []byte
+		vectorContent []byte
+		wantCount     int
+		wantLog       bool
+	}{
+		{"undamaged", textContent, vectorContent, 3, false},
+		{"empty", nil, nil, 0, false},
+		{"torn text", textContent[:len(textContent)-1], vectorContent[:2*vectorRecordSize], 2, true},
+		{"partial text header", textContent[:2*textRecordSize+5], vectorContent[:2*vectorRecordSize], 2, true},
+		{"text without vector", textContent, vectorContent[:2*vectorRecordSize], 2, true},
+		{"torn vector", textContent, vectorContent[:len(vectorContent)-1], 2, true},
+		{"vector without text", textContent, extraVector, 3, true},
+		{"flipped text byte in the middle", flipByte(textContent, textRecordSize+textHeaderSize), vectorContent, 1, true},
+		{"huge text length", flipByte(textContent, textRecordSize+11), vectorContent, 1, true},
+		{"different vector id", textContent, mismatchedVector, 1, true},
+		{"duplicate id", duplicateText, duplicateVector, 2, true},
+		{"vektor.dat lost", textContent, nil, 0, true},
+	}
+	for _, recoveryCase := range recoveryCases {
+		t.Run(recoveryCase.caseName, func(t *testing.T) {
 			directory := t.TempDir()
-			saveTestRecords(t, directory, map[uint64]string{1: "one", 2: "two"})
-			filePath := filepath.Join(directory, damageCase.fileName)
-			fileContent, err := os.ReadFile(filePath)
-			if err != nil {
-				t.Fatal(err)
+			writeTestFiles(t, directory, recoveryCase.textContent, recoveryCase.vectorContent)
+			logOutput := captureLog(t)
+
+			recovered := openTestStore(t, directory)
+			if got := recovered.Sayi(); got != recoveryCase.wantCount {
+				t.Errorf("Sayi = %d, want %d", got, recoveryCase.wantCount)
 			}
-			if err := os.WriteFile(filePath, damageCase.damage(fileContent), 0o644); err != nil {
-				t.Fatal(err)
+			if gotLog := logOutput.Len() > 0; gotLog != recoveryCase.wantLog {
+				t.Errorf("recovery log = %q, want a message: %v", logOutput, recoveryCase.wantLog)
 			}
-			if _, err := AcDiskDepo(directory); !errors.Is(err, damageCase.wantError) {
-				t.Errorf("AcDiskDepo error = %v, want %v", err, damageCase.wantError)
+			checkTestFiles(t, directory,
+				recoveryCase.textContent[:recoveryCase.wantCount*textRecordSize],
+				recoveryCase.vectorContent[:recoveryCase.wantCount*vectorRecordSize])
+			for _, id := range allIDs {
+				if err := recovered.Kaydet(id, recordText(id), testVector(int(id))); err != nil {
+					t.Fatalf("Kaydet(%d) after recovery: %v", id, err)
+				}
+			}
+			closeTestStore(t, recovered)
+			checkTestFiles(t, directory, textContent, vectorContent)
+
+			logOutput.Reset()
+			reopened := openTestStore(t, directory)
+			defer closeTestStore(t, reopened)
+			if reopened.Sayi() != len(allIDs) || logOutput.Len() > 0 {
+				t.Errorf("second open: Sayi = %d, log = %q; want %d and no log", reopened.Sayi(), logOutput, len(allIDs))
 			}
 		})
 	}
 }
 
-// FuzzIndexTextFile feeds arbitrary bytes as metin.dat to the index scan.
-// It must never panic or allocate without bound; on success every indexed
-// record must read back with a valid checksum, and on failure the error
-// must be one of the scan's own errors.
+// TestRecoveryAtEveryTextCut stops the write of a second record after every
+// possible number of text bytes; only the first record may survive.
 // Author: TASK-1
-func FuzzIndexTextFile(f *testing.F) {
-	f.Add([]byte{})
-	f.Add(encodeTextRecord(1, "one"))
-	f.Add(append(encodeTextRecord(1, "one"), encodeTextRecord(2, "two")...))
-	f.Add(append(encodeTextRecord(1, "one"), encodeTextRecord(1, "one")...))
-	f.Add([]byte{1, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0})
-	f.Fuzz(func(t *testing.T, fileContent []byte) {
-		filePath := filepath.Join(t.TempDir(), textFileName)
-		if err := os.WriteFile(filePath, fileContent, 0o644); err != nil {
-			t.Fatal(err)
+func TestRecoveryAtEveryTextCut(t *testing.T) {
+	captureLog(t)
+	textContent, vectorContent := encodeTestFiles([]uint64{1, 2}, []uint64{1})
+	firstRecordSize := len(textContent) / 2
+	directory := t.TempDir()
+	for writtenBytes := firstRecordSize; writtenBytes <= len(textContent); writtenBytes++ {
+		writeTestFiles(t, directory, textContent[:writtenBytes], vectorContent)
+		store := openTestStore(t, directory)
+		if got := store.Sayi(); got != 1 {
+			t.Errorf("cut after %d text bytes: Sayi = %d, want 1", writtenBytes, got)
 		}
-		textFile, err := os.Open(filePath)
+		closeTestStore(t, store)
+		checkTestFiles(t, directory, textContent[:firstRecordSize], vectorContent)
+	}
+}
+
+// TestRecoveryKeepsFilesOnReadError opens metin.dat write-only, so every
+// read fails: recovery must return the error and leave both files alone.
+// Author: TASK-1
+func TestRecoveryKeepsFilesOnReadError(t *testing.T) {
+	directory := t.TempDir()
+	textContent, vectorContent := encodeTestFiles([]uint64{1, 2}, []uint64{1, 2})
+	writeTestFiles(t, directory, textContent, vectorContent)
+	textFile, err := os.OpenFile(filepath.Join(directory, textFileName), os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vectorFile, err := openDataFile(directory, vectorFileName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := &DiskDepo{textFile: textFile, vectorFile: vectorFile, textOffsetByID: map[uint64]int64{}}
+	defer closeTestStore(t, store)
+	if err := store.recoverRecords(); err == nil || isDamage(err) {
+		t.Errorf("recoverRecords = %v, want a read error", err)
+	}
+	checkTestFiles(t, directory, textContent, vectorContent)
+}
+
+// FuzzIndexMatchingRecords feeds damaged files to the recovery scan:
+// arbitrary bytes as metin.dat, and a vektor.dat with one record per byte
+// of vectorIDs (at most 16) whose last cutBytes bytes are missing. Vectors
+// are built from ids because raw 1544-byte records make the fuzzer spend
+// its time on minimizing inputs. The scan must never panic or allocate
+// without bound, may stop only on damage, and must keep a valid prefix:
+// every indexed record reads back, vektor.dat has one record per text, and
+// scanning the kept prefix again finds the same records and no damage.
+// Author: TASK-1
+func FuzzIndexMatchingRecords(f *testing.F) {
+	textContent, _ := encodeTestFiles([]uint64{1, 2}, nil)
+	duplicateText, _ := encodeTestFiles([]uint64{1, 1}, nil)
+	f.Add([]byte{}, []byte{}, uint16(0))
+	f.Add(textContent, []byte{1, 2}, uint16(0))
+	f.Add(textContent, []byte{1, 2}, uint16(1))
+	f.Add(textContent, []byte{1, 2, 3}, uint16(0))
+	f.Add(textContent[:len(textContent)-1], []byte{1, 2}, uint16(0))
+	f.Add(duplicateText, []byte{1, 1}, uint16(0))
+	f.Add([]byte{1, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0}, []byte{1}, uint16(0))
+	f.Fuzz(func(t *testing.T, fuzzedText, vectorIDs []byte, cutBytes uint16) {
+		var fuzzedVector []byte
+		for _, vectorID := range vectorIDs[:min(len(vectorIDs), 16)] {
+			fuzzedVector = append(fuzzedVector, encodeVectorRecord(uint64(vectorID), make([]byte, vektor.Bayt))...)
+		}
+		fuzzedVector = fuzzedVector[:max(0, len(fuzzedVector)-int(cutBytes))]
+		directory := t.TempDir()
+		writeTestFiles(t, directory, fuzzedText, fuzzedVector)
+		textFile, err := openDataFile(directory, textFileName)
 		if err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() {
-			if closeErr := textFile.Close(); closeErr != nil {
-				t.Error(closeErr)
-			}
-		})
-		store := &DiskDepo{textFile: textFile, textOffsetByID: map[uint64]int64{}}
-		recordCount, err := store.indexTextFile(int64(len(fileContent)))
+		vectorFile, err := openDataFile(directory, vectorFileName)
 		if err != nil {
-			if !errors.Is(err, errTornRecord) && !errors.Is(err, errChecksumMismatch) && !errors.Is(err, errDuplicateID) {
-				t.Fatalf("unexpected scan error: %v", err)
-			}
-			return
+			t.Fatal(err)
 		}
-		if recordCount != len(store.textOffsetByID) {
-			t.Fatalf("scan counted %d records but indexed %d", recordCount, len(store.textOffsetByID))
+		store := &DiskDepo{textFile: textFile, vectorFile: vectorFile, textOffsetByID: map[uint64]int64{}}
+		defer closeTestStore(t, store)
+		scanErr := store.indexMatchingRecords(int64(len(fuzzedText)), int64(len(fuzzedVector)))
+		if scanErr != nil && !isDamage(scanErr) {
+			t.Fatalf("unexpected scan error: %v", scanErr)
+		}
+		keptEverything := store.textFileSize == int64(len(fuzzedText)) && store.vectorFileSize == int64(len(fuzzedVector))
+		if keptEverything != (scanErr == nil) {
+			t.Fatalf("kept %d and %d bytes of %d and %d with scan error %v",
+				store.textFileSize, store.vectorFileSize, len(fuzzedText), len(fuzzedVector), scanErr)
+		}
+		if store.publishedCount != len(store.textOffsetByID) || store.vectorFileSize != int64(store.publishedCount)*vectorRecordSize {
+			t.Fatalf("published %d records, indexed %d, kept %d vector bytes",
+				store.publishedCount, len(store.textOffsetByID), store.vectorFileSize)
 		}
 		for id, textOffset := range store.textOffsetByID {
 			if _, err := store.readTextUnlocked(textOffset); err != nil {
 				t.Fatalf("indexed id %d does not read back: %v", id, err)
 			}
+		}
+		rescanned := &DiskDepo{textFile: textFile, vectorFile: vectorFile, textOffsetByID: map[uint64]int64{}}
+		if err := rescanned.indexMatchingRecords(store.textFileSize, store.vectorFileSize); err != nil || rescanned.publishedCount != store.publishedCount {
+			t.Fatalf("second scan of the kept prefix: %d records, %v; want %d, nil", rescanned.publishedCount, err, store.publishedCount)
 		}
 	})
 }
