@@ -1,9 +1,10 @@
 // File: dugum/disk_test.go
-// Author: TASK-1
-// Purpose: Tests for the DiskDepo write path: the exact byte layout of both
-//   files, save/close/reopen/read, idempotent saves (also concurrent),
-//   rejected inputs, ErrClosed after Kapat, damaged files on open, a fuzz
-//   target for the metin.dat scan, and a Kaydet benchmark (with fsync).
+// Author: TASK-1, TASK-2
+// Purpose: Tests for DiskDepo: the exact byte layout of both files,
+//   save/close/reopen/read, idempotent saves (also concurrent), rejected
+//   inputs, ErrClosed after Kapat, damaged files on open, a fuzz target for
+//   the metin.dat scan, mmap search via Ara (ranking, remapping on growth,
+//   edge cases, concurrent Kaydet/Ara/Kapat), and Kaydet/Ara benchmarks.
 // Imports:
 //   - bytes: Equal to compare file contents
 //   - encoding/binary: LittleEndian to build the expected layout by hand
@@ -13,7 +14,7 @@
 //   - path/filepath: Join for the data file paths
 //   - sync: WaitGroup for the concurrency tests
 //   - testing: T, B, F and TB
-//   - vektordeposu/vektor: Boyut, Kodla and ErrBoyut
+//   - vektordeposu/vektor: Boyut, Kodla, ErrBoyut and Sonuc
 // Exports:
 //   - none
 
@@ -373,6 +374,273 @@ func BenchmarkKaydet(b *testing.B) {
 	for b.Loop() {
 		nextID++
 		if err := store.Kaydet(nextID, "a sentence of a typical tale", vector); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// basisVector returns a vektor.Boyut-length vector with weight at axis and
+// zero in all other positions, so dot products are exact without rounding.
+// Author: TASK-2
+// Time: O(d) for d = vektor.Boyut.
+// Space: O(d).
+// Syscalls: none
+func basisVector(axis int, weight float32) []float32 {
+	values := make([]float32, vektor.Boyut)
+	values[axis] = weight
+	return values
+}
+
+// TestSearchRankingAndText checks that Ara ranks by dot product, breaks
+// ties by smaller id, loads matching texts, and works after reopening.
+// Author: TASK-2
+func TestSearchRankingAndText(t *testing.T) {
+	directory := t.TempDir()
+	store := openTestStore(t, directory)
+	if err := store.Kaydet(10, "low", vektor.Kodla(basisVector(0, 0.25))); err != nil {
+		t.Fatalf("Kaydet(10): %v", err)
+	}
+	if err := store.Kaydet(30, "tie-high-id", vektor.Kodla(basisVector(0, 0.5))); err != nil {
+		t.Fatalf("Kaydet(30): %v", err)
+	}
+	if err := store.Kaydet(20, "tie-low-id", vektor.Kodla(basisVector(0, 0.5))); err != nil {
+		t.Fatalf("Kaydet(20): %v", err)
+	}
+	if err := store.Kaydet(40, "best", vektor.Kodla(basisVector(0, 1.0))); err != nil {
+		t.Fatalf("Kaydet(40): %v", err)
+	}
+	if err := store.Kaydet(50, "orthogonal", vektor.Kodla(basisVector(1, 1.0))); err != nil {
+		t.Fatalf("Kaydet(50): %v", err)
+	}
+
+	wantResults := []vektor.Sonuc{
+		{ID: 40, Skor: 1.0, Metin: "best"},
+		{ID: 20, Skor: 0.5, Metin: "tie-low-id"},
+		{ID: 30, Skor: 0.5, Metin: "tie-high-id"},
+	}
+	query := basisVector(0, 1.0)
+	results, err := store.Ara(query, 3)
+	if err != nil {
+		t.Fatalf("Ara: %v", err)
+	}
+	if len(results) != len(wantResults) {
+		t.Fatalf("Ara returned %d results, want %d", len(results), len(wantResults))
+	}
+	for index := range wantResults {
+		if results[index] != wantResults[index] {
+			t.Errorf("result[%d] = %+v, want %+v", index, results[index], wantResults[index])
+		}
+	}
+	closeTestStore(t, store)
+
+	reopened := openTestStore(t, directory)
+	defer closeTestStore(t, reopened)
+	reopenedResults, err := reopened.Ara(query, 3)
+	if err != nil {
+		t.Fatalf("Ara after reopen: %v", err)
+	}
+	if len(reopenedResults) != len(wantResults) {
+		t.Fatalf("Ara after reopen returned %d results, want %d", len(reopenedResults), len(wantResults))
+	}
+	for index := range wantResults {
+		if reopenedResults[index] != wantResults[index] {
+			t.Errorf("reopened result[%d] = %+v, want %+v", index, reopenedResults[index], wantResults[index])
+		}
+	}
+}
+
+// TestSearchGrowthRemaps checks that Ara lazily grows its mmap when new
+// records are saved after an earlier search.
+// Author: TASK-2
+func TestSearchGrowthRemaps(t *testing.T) {
+	store := openTestStore(t, t.TempDir())
+	defer closeTestStore(t, store)
+	query := basisVector(0, 1.0)
+
+	if err := store.Kaydet(1, "first", vektor.Kodla(basisVector(0, 0.25))); err != nil {
+		t.Fatalf("Kaydet(1): %v", err)
+	}
+	if err := store.Kaydet(2, "second", vektor.Kodla(basisVector(0, 0.5))); err != nil {
+		t.Fatalf("Kaydet(2): %v", err)
+	}
+	firstResults, err := store.Ara(query, 2)
+	if err != nil {
+		t.Fatalf("first Ara: %v", err)
+	}
+	if len(firstResults) != 2 || firstResults[0].ID != 2 {
+		t.Fatalf("first Ara = %+v, want id 2 first", firstResults)
+	}
+	if len(store.vectorMapping) != 2*vectorRecordSize {
+		t.Fatalf("initial mapping = %d bytes, want %d", len(store.vectorMapping), 2*vectorRecordSize)
+	}
+
+	if err := store.Kaydet(3, "newest", vektor.Kodla(basisVector(0, 1.0))); err != nil {
+		t.Fatalf("Kaydet(3): %v", err)
+	}
+	if err := store.Kaydet(4, "fourth", vektor.Kodla(basisVector(0, 0.75))); err != nil {
+		t.Fatalf("Kaydet(4): %v", err)
+	}
+	secondResults, err := store.Ara(query, 2)
+	if err != nil {
+		t.Fatalf("second Ara: %v", err)
+	}
+	if len(secondResults) != 2 || secondResults[0].ID != 3 || secondResults[1].ID != 4 {
+		t.Fatalf("second Ara = %+v, want ids 3 then 4", secondResults)
+	}
+	if len(store.vectorMapping) != 4*vectorRecordSize {
+		t.Fatalf("grown mapping = %d bytes, want %d", len(store.vectorMapping), 4*vectorRecordSize)
+	}
+}
+
+// TestSearchEdgeCasesAndErrors checks empty stores, non-positive limits,
+// wrong query length, missing text entries, unmapping on Kapat, and
+// ErrClosed after Kapat.
+// Author: TASK-2
+func TestSearchEdgeCasesAndErrors(t *testing.T) {
+	store := openTestStore(t, t.TempDir())
+	query := basisVector(0, 1.0)
+
+	results, err := store.Ara(query, 5)
+	if err != nil || len(results) != 0 {
+		t.Errorf("Ara on empty store = %+v, %v; want empty, nil", results, err)
+	}
+	if results, err = store.Ara(query, 0); err != nil || len(results) != 0 {
+		t.Errorf("Ara(limit=0) = %+v, %v; want empty, nil", results, err)
+	}
+	if results, err = store.Ara(query, -2); err != nil || len(results) != 0 {
+		t.Errorf("Ara(limit=-2) = %+v, %v; want empty, nil", results, err)
+	}
+	if _, err = store.Ara(make([]float32, 10), 5); !errors.Is(err, vektor.ErrBoyut) {
+		t.Errorf("Ara with wrong query length = %v, want vektor.ErrBoyut", err)
+	}
+
+	if err = store.Kaydet(1, "only", vektor.Kodla(query)); err != nil {
+		t.Fatalf("Kaydet(1): %v", err)
+	}
+	delete(store.textOffsetByID, 1)
+	if _, err = store.Ara(query, 5); !errors.Is(err, errFilesDisagree) {
+		t.Errorf("Ara with missing text entry = %v, want errFilesDisagree", err)
+	}
+
+	if store.vectorMapping == nil {
+		t.Fatal("vectorMapping is nil before Kapat")
+	}
+	closeTestStore(t, store)
+	if store.vectorMapping != nil {
+		t.Error("vectorMapping is still set after Kapat")
+	}
+	if _, err = store.Ara(query, 5); !errors.Is(err, ErrClosed) {
+		t.Errorf("Ara after Kapat = %v, want ErrClosed", err)
+	}
+}
+
+// TestConcurrentSearchSaveAndClose runs Kaydet and Ara concurrently under
+// the race detector, then closes the store while calls are still active.
+// Author: TASK-2
+func TestConcurrentSearchSaveAndClose(t *testing.T) {
+	store := openTestStore(t, t.TempDir())
+	defer closeTestStore(t, store)
+	query := basisVector(0, 1.0)
+
+	var searchGroup sync.WaitGroup
+	for writerNumber := range 2 {
+		searchGroup.Go(func() {
+			for recordNumber := range 15 {
+				id := uint64(writerNumber*100 + recordNumber + 1)
+				if err := store.Kaydet(id, "concurrent search", vektor.Kodla(query)); err != nil {
+					t.Errorf("Kaydet(%d): %v", id, err)
+				}
+			}
+		})
+	}
+	for range 4 {
+		searchGroup.Go(func() {
+			for range 40 {
+				results, err := store.Ara(query, 5)
+				if err != nil {
+					t.Errorf("Ara: %v", err)
+					return
+				}
+				for _, result := range results {
+					if result.Metin != "concurrent search" {
+						t.Errorf("Ara returned text %q, want %q", result.Metin, "concurrent search")
+					}
+				}
+			}
+		})
+	}
+	searchGroup.Wait()
+
+	var closeGroup sync.WaitGroup
+	for range 4 {
+		closeGroup.Go(func() {
+			for range 30 {
+				if _, err := store.Ara(query, 5); err != nil && !errors.Is(err, ErrClosed) {
+					t.Errorf("Ara during close: %v", err)
+				}
+			}
+		})
+	}
+	closeGroup.Go(func() {
+		for recordNumber := range 15 {
+			id := uint64(1000 + recordNumber)
+			if err := store.Kaydet(id, "closing", vektor.Kodla(query)); err != nil && !errors.Is(err, ErrClosed) {
+				t.Errorf("Kaydet during close: %v", err)
+			}
+		}
+	})
+	closeGroup.Go(func() {
+		if err := store.Kapat(); err != nil {
+			t.Errorf("Kapat: %v", err)
+		}
+	})
+	closeGroup.Wait()
+}
+
+// TestBytesAsFloat32Slice verifies that little-endian encoded float32 bytes
+// decode back to the exact original values without copying.
+// Author: TASK-2
+func TestBytesAsFloat32Slice(t *testing.T) {
+	wantValues := basisVector(7, 0.75)
+	wantValues[0] = -1.5
+	wantValues[vektor.Boyut-1] = 2.25
+	encoded := vektor.Kodla(wantValues)
+	gotValues := bytesAsFloat32Slice(encoded)
+	if len(gotValues) != len(wantValues) {
+		t.Fatalf("len(gotValues) = %d, want %d", len(gotValues), len(wantValues))
+	}
+	for index := range wantValues {
+		if gotValues[index] != wantValues[index] {
+			t.Errorf("gotValues[%d] = %v, want %v", index, gotValues[index], wantValues[index])
+		}
+	}
+}
+
+// BenchmarkAra measures a warm mmap search over 1,000 records.
+// Author: TASK-2
+func BenchmarkAra(b *testing.B) {
+	directory := b.TempDir()
+	var textData []byte
+	var vectorData []byte
+	for recordNumber := range 1000 {
+		id := uint64(recordNumber + 1)
+		textData = append(textData, encodeTextRecord(id, "a sentence of a typical tale")...)
+		vectorData = append(vectorData, encodeVectorRecord(id, testVector(recordNumber+1))...)
+	}
+	if err := os.WriteFile(filepath.Join(directory, textFileName), textData, 0o644); err != nil {
+		b.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(directory, vectorFileName), vectorData, 0o644); err != nil {
+		b.Fatal(err)
+	}
+	store := openTestStore(b, directory)
+	defer closeTestStore(b, store)
+	query := basisVector(0, 1.0)
+	if _, err := store.Ara(query, 10); err != nil {
+		b.Fatal(err)
+	}
+	for b.Loop() {
+		if _, err := store.Ara(query, 10); err != nil {
 			b.Fatal(err)
 		}
 	}
