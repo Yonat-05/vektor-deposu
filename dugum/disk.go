@@ -6,7 +6,9 @@
 //   record to Getir, Ara and Sayi and return nil. On open, both files are
 //   scanned side by side to rebuild the id -> offset index; at the first
 //   damaged or mismatched record both are truncated, so record i of
-//   metin.dat and record i of vektor.dat always have the same id.
+//   metin.dat and record i of vektor.dat always have the same id. Ara scans
+//   vektor.dat through a lazily grown read-only mmap and loads only the top
+//   matching texts from metin.dat with pread64.
 //   File formats (little-endian):
 //     metin.dat   [id uint64][length uint32][crc32 uint32][text bytes]
 //     vektor.dat  [id uint64][384 x float32]   (1544 bytes per record)
@@ -22,7 +24,9 @@
 //   - os: OpenFile, Open and File methods (Write, Sync, ReadAt, Truncate, Stat, Close)
 //   - path/filepath: Join for the data file paths
 //   - sync: Mutex and RWMutex for the two locks
-//   - vektordeposu/vektor: Bayt, ErrBoyut and Sonuc
+//   - syscall: Mmap, Munmap, PROT_READ and MAP_SHARED for mapping vektor.dat
+//   - unsafe: Pointer, Slice and SliceData to view mapped bytes as float32
+//   - vektordeposu/vektor: Boyut, Bayt, ErrBoyut, IcCarpim, EnIyiK and Sonuc
 // Exports:
 //   - AcDiskDepo
 //   - DiskDepo
@@ -47,6 +51,8 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"syscall"
+	"unsafe"
 
 	"vektordeposu/vektor"
 )
@@ -516,14 +522,135 @@ func (store *DiskDepo) readTextUnlocked(textOffset int64) (string, error) {
 	return string(textBytes), nil
 }
 
-// Ara is written by TASK-2 (mmap search over vektor.dat). Until then it
-// returns ErrYapilmadi, like the template stub.
-// Author: TASK-1
+// Ara scans all published vectors in the memory-mapped vektor.dat file,
+// ranks them by dot product against query, and returns the top limit
+// matches with their text loaded from metin.dat. If vektor.dat grew since
+// the last mapping, Ara remaps it under an exclusive stateLock before
+// scanning.
+// Author: TASK-2
+// Time: O(n*d + n log n) for n vectors of dimension d = vektor.Boyut, plus
+// up to 2*limit pread64 calls and an occasional mmap/munmap on growth.
+// Space: O(n) for the score slice before taking the top limit results.
+// Syscalls: mmap, munmap, pread64
+func (store *DiskDepo) Ara(query []float32, limit int) ([]vektor.Sonuc, error) {
+	if len(query) != vektor.Boyut {
+		return nil, vektor.ErrBoyut
+	}
+	if limit <= 0 {
+		return nil, nil
+	}
+
+	store.stateLock.RLock()
+	for {
+		if store.closed {
+			store.stateLock.RUnlock()
+			return nil, ErrClosed
+		}
+		requiredBytes := store.publishedCount * vectorRecordSize
+		if requiredBytes == 0 {
+			store.stateLock.RUnlock()
+			return nil, nil
+		}
+		if len(store.vectorMapping) >= requiredBytes {
+			break
+		}
+		store.stateLock.RUnlock()
+		if err := store.remapVectors(); err != nil {
+			return nil, err
+		}
+		store.stateLock.RLock()
+	}
+	defer store.stateLock.RUnlock()
+
+	recordCount := store.publishedCount
+	scores := make([]vektor.Sonuc, recordCount)
+	for index := range recordCount {
+		offset := index * vectorRecordSize
+		recordID := binary.LittleEndian.Uint64(store.vectorMapping[offset : offset+8])
+		vectorBytes := store.vectorMapping[offset+8 : offset+vectorRecordSize]
+		vectorValues := bytesAsFloat32Slice(vectorBytes)
+		scores[index] = vektor.Sonuc{
+			ID:   recordID,
+			Skor: vektor.IcCarpim(query, vectorValues),
+		}
+	}
+
+	topResults := vektor.EnIyiK(scores, limit)
+	for index := range topResults {
+		recordID := topResults[index].ID
+		textOffset, found := store.textOffsetByID[recordID]
+		if !found {
+			return nil, fmt.Errorf("%s: missing text for id %d: %w", textFileName, recordID, errFilesDisagree)
+		}
+		text, err := store.readTextUnlocked(textOffset)
+		if err != nil {
+			return nil, err
+		}
+		topResults[index].Metin = text
+	}
+	return topResults, nil
+}
+
+// remapVectors unmaps the previous vektor.dat region and creates a new
+// read-only shared mapping sized to all currently published records.
+// Author: TASK-2
+// Time: O(1) kernel mapping update (pages fault in lazily on read).
+// Space: O(1).
+// Syscalls: munmap, mmap
+func (store *DiskDepo) remapVectors() error {
+	store.stateLock.Lock()
+	defer store.stateLock.Unlock()
+	if store.closed {
+		return ErrClosed
+	}
+	requiredBytes := store.publishedCount * vectorRecordSize
+	if requiredBytes == 0 || len(store.vectorMapping) >= requiredBytes {
+		return nil
+	}
+	if err := store.unmapLocked(); err != nil {
+		return err
+	}
+	mapped, err := syscall.Mmap(
+		int(store.vectorFile.Fd()),
+		0,
+		requiredBytes,
+		syscall.PROT_READ,
+		syscall.MAP_SHARED,
+	)
+	if err != nil {
+		return fmt.Errorf("mmap %s: %w", vectorFileName, err)
+	}
+	store.vectorMapping = mapped
+	return nil
+}
+
+// unmapLocked releases the current vektor.dat memory mapping. The caller
+// must hold stateLock exclusively.
+// Author: TASK-2
+// Time: O(1).
+// Space: O(1).
+// Syscalls: munmap
+func (store *DiskDepo) unmapLocked() error {
+	if store.vectorMapping == nil {
+		return nil
+	}
+	err := syscall.Munmap(store.vectorMapping)
+	store.vectorMapping = nil
+	if err != nil {
+		return fmt.Errorf("munmap %s: %w", vectorFileName, err)
+	}
+	return nil
+}
+
+// bytesAsFloat32Slice reinterprets a 4-byte-aligned little-endian byte
+// slice as a float32 slice without copying.
+// Author: TASK-2
 // Time: O(1).
 // Space: O(1).
 // Syscalls: none
-func (store *DiskDepo) Ara(_ []float32, _ int) ([]vektor.Sonuc, error) {
-	return nil, ErrYapilmadi
+func bytesAsFloat32Slice(rawBytes []byte) []float32 {
+	firstFloat := (*float32)(unsafe.Pointer(unsafe.SliceData(rawBytes)))
+	return unsafe.Slice(firstFloat, len(rawBytes)/4)
 }
 
 // Sayi returns the number of published records; the node reports it to
@@ -538,14 +665,14 @@ func (store *DiskDepo) Sayi() int {
 	return store.publishedCount
 }
 
-// Kapat closes both files. It takes both locks (writeMutex first), so it
-// waits for a running Kaydet and for readers holding stateLock. After it,
-// every method returns ErrClosed; a second Kapat returns nil. TASK-2 adds
-// the munmap of vectorMapping here.
-// Author: TASK-1
+// Kapat unmaps vektor.dat and closes both files. It takes both locks
+// (writeMutex first), so it waits for a running Kaydet and for readers
+// holding stateLock. After it, every method returns ErrClosed; a second
+// Kapat returns nil.
+// Author: TASK-1, TASK-2
 // Time: O(1).
 // Space: O(1).
-// Syscalls: close, close
+// Syscalls: munmap, close, close
 func (store *DiskDepo) Kapat() error {
 	store.writeMutex.Lock()
 	defer store.writeMutex.Unlock()
@@ -555,8 +682,7 @@ func (store *DiskDepo) Kapat() error {
 		return nil
 	}
 	store.closed = true
-	store.vectorMapping = nil
-	return errors.Join(store.textFile.Close(), store.vectorFile.Close())
+	return errors.Join(store.unmapLocked(), store.textFile.Close(), store.vectorFile.Close())
 }
 
 // encodeTextRecord returns the metin.dat bytes of one record:
