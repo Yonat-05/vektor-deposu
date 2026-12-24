@@ -9,11 +9,16 @@
 //   The Yerlesim interface and the error values come from the course
 //   template; TASK-3 rewrote only their comments.
 // Imports:
-//   - context: Context for the time limits of a request
+//   - context: Context and WithTimeout for the time limits of a request
 //   - encoding/binary: LittleEndian to turn an id into the bytes to hash
-//   - errors: New for the error values
-//   - fmt: Errorf for the errors of YeniShardYerlesim
+//   - errors: New for the error values, Join when an abort fails
+//   - fmt: Errorf for the errors of YeniShardYerlesim and Ekle
 //   - hash/fnv: New64a, the hash that maps an id to a shard
+//   - slices: Clone, Contains and ContainsFunc for the lists of nodes
+//   - sync: WaitGroup to wait for the parallel Kaydet calls
+//   - time: Second for the time limits
+//   - vektordeposu/kumepb: KaydetIstek, the request that stores a record,
+//     and GetirIstek, the request that reads one
 //   - vektordeposu/vektor: Sonuc, one search result
 // Exports:
 //   - Yerlesim
@@ -37,7 +42,11 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"slices"
+	"sync"
+	"time"
 
+	"vektordeposu/kumepb"
 	"vektordeposu/vektor"
 )
 
@@ -90,6 +99,16 @@ const (
 	// maxReplicaCount is the largest R: a catalog record has room for this
 	// many node ids.
 	maxReplicaCount = catalogMaxNodeCount
+)
+
+// Time limits of the requests to the nodes, from the assignment (6.2, 6.4).
+const (
+	// saveTimeout is how long one node may take to confirm a Kaydet. A node
+	// that hangs costs this much, not the whole ADD.
+	saveTimeout = 3 * time.Second
+	// getTimeout is how long one node may take to send back a record in
+	// Getir. A node that hangs costs this much, then the next copy is tried.
+	getTimeout = time.Second
 )
 
 // ShardYerlesim splits the records into shards and stores every shard on R
@@ -165,24 +184,268 @@ func nodesOfShard(shard int, nodes []Uye, replicaCount int) []Uye {
 	return chosenNodes
 }
 
-// Ekle adds a record to R nodes and then to the catalog.
-// Not written yet: it returns ErrYapilmadi.
+// Ekle adds a record to R nodes and then to the catalog. First it reserves
+// the id in the catalog: ErrVar if the id is stored or another ADD for it is
+// running, so of two ADDs for one id at the same time only one goes on. With
+// fewer than R live nodes it gives up before sending anything. Otherwise
+// collectCopies sends Kaydet to the nodes in groups until R confirm or too
+// few nodes are left to reach R, and when R confirmed, the nodes that
+// confirmed are committed: the catalog record is fsynced before
+// nil, which the client sees as OK. When R copies cannot be collected the
+// reservation is ended with abort and the result is ErrYetersizKopya. A
+// commit error is returned wrapped with the id, and abort is never called
+// after commit, because commit already ended the reservation.
+// Author: TASK-3
+// Time: O(n * r) for n known nodes and r copies, plus at most n groups of
+// up to saveTimeout each and one fsync.
+// Space: O(n).
+// Syscalls: pwrite64 and fsync through catalog.commit
+func (placement *ShardYerlesim) Ekle(ctx context.Context, id uint64, text string, vector []byte) error {
+	if reserveError := placement.recordCatalog.reserve(id); reserveError != nil {
+		return reserveError
+	}
+	candidates := candidateNodes(shardOf(id), placement.kume.Uyeler(), placement.kopya)
+	if len(candidates) < placement.kopya {
+		return placement.cancelAdd(id)
+	}
+	saveRequest := &kumepb.KaydetIstek{Id: id, Metin: text, Vektor: vector}
+	confirmedNodeIDs := placement.collectCopies(ctx, saveRequest, candidates)
+	if len(confirmedNodeIDs) < placement.kopya {
+		return placement.cancelAdd(id)
+	}
+	if commitError := placement.recordCatalog.commit(id, confirmedNodeIDs); commitError != nil {
+		return fmt.Errorf("add id %d to the catalog: %w", id, commitError)
+	}
+	return nil
+}
+
+// cancelAdd ends the reservation of an ADD that could not collect R copies
+// and returns ErrYetersizKopya. abort fails only when the reservation is
+// missing, which would be a bug; that error is joined to ErrYetersizKopya,
+// so the client still gets ERROR YETERSIZ_KOPYA and the log shows both.
 // Author: TASK-3
 // Time: O(1).
 // Space: O(1).
 // Syscalls: none
-func (y *ShardYerlesim) Ekle(ctx context.Context, id uint64, metin string, v []byte) error {
-	return ErrYapilmadi
+func (placement *ShardYerlesim) cancelAdd(id uint64) error {
+	if abortError := placement.recordCatalog.abort(id); abortError != nil {
+		return errors.Join(ErrYetersizKopya, abortError)
+	}
+	return ErrYetersizKopya
+}
+
+// liveNodesOf returns the nodes that are marked CANLI, in the same order.
+// Author: TASK-3
+// Time: O(n) for n nodes.
+// Space: O(n) for the returned list.
+// Syscalls: none
+func liveNodesOf(nodes []Uye) []Uye {
+	liveNodes := make([]Uye, 0, len(nodes))
+	for _, node := range nodes {
+		if node.Canli {
+			liveNodes = append(liveNodes, node)
+		}
+	}
+	return liveNodes
+}
+
+// backupOrder returns the live nodes turned round, so that the list starts
+// at position (shard / allNodeCount) % len(liveNodes) and goes back to the
+// first node after the last one. Why this start: a dead node holds every
+// allNodeCount-th shard of the map, and for those shards shard /
+// allNodeCount goes 0, 1, 2, ..., so the start walks along the live list and
+// the share of the dead node is spread over all live nodes instead of
+// falling on one neighbor. allNodeCount is the number of known nodes, dead
+// ones included. With no live node the list is empty.
+// Author: TASK-3
+// Time: O(l) for l live nodes.
+// Space: O(l) for the returned list.
+// Syscalls: none
+func backupOrder(shard, allNodeCount int, liveNodes []Uye) []Uye {
+	if len(liveNodes) == 0 {
+		return nil
+	}
+	startPosition := (shard / allNodeCount) % len(liveNodes)
+	return append(slices.Clone(liveNodes[startPosition:]), liveNodes[:startPosition]...)
+}
+
+// candidateNodes returns every live node once, in the order Ekle tries them:
+// first the shard's map nodes that are live, in map order, then the other
+// live nodes in backupOrder. A map node that is marked OLU is left out, so
+// the first replicaCount candidates already hold its backup and no time is
+// lost on a node known to be dead. allNodes must be one snapshot of
+// Kume.Uyeler, so that the map and the live list agree.
+// Author: TASK-3
+// Time: O(n * r) for n known nodes and r copies.
+// Space: O(n) for the returned list.
+// Syscalls: none
+func candidateNodes(shard int, allNodes []Uye, replicaCount int) []Uye {
+	liveMapNodes := liveNodesOf(nodesOfShard(shard, allNodes, replicaCount))
+	candidates := slices.Clone(liveMapNodes)
+	for _, backupNode := range backupOrder(shard, len(allNodes), liveNodesOf(allNodes)) {
+		if !slices.Contains(liveMapNodes, backupNode) {
+			candidates = append(candidates, backupNode)
+		}
+	}
+	return candidates
+}
+
+// collectCopies sends the record to the candidates in groups until R nodes
+// confirmed, and returns the ids of the nodes that confirmed, in candidate
+// order. missingCopies is R minus the nodes that confirmed so far, and each
+// group goes to the next missingCopies candidates: the first group holds R
+// nodes, and a later group only replaces the copies that failed, so no more
+// than R copies are made. The calls of one group run in parallel, and the
+// next group starts when the whole group has answered. nextCandidate is the
+// position of the first candidate not tried yet, so no node is tried twice.
+// The loop stops for one of two reasons: missingCopies is 0, because R nodes
+// confirmed; or fewer candidates are left than copies are missing, because R
+// can no longer be reached, and sending to the rest would only leave useless
+// copies and could cost up to saveTimeout more. The second check also keeps
+// every group inside the candidate list.
+// Author: TASK-3
+// Time: O(c) for c candidates, plus at most c groups of up to saveTimeout.
+// Space: O(c).
+// Syscalls: none of its own; see saveOnNode
+func (placement *ShardYerlesim) collectCopies(ctx context.Context, saveRequest *kumepb.KaydetIstek, candidates []Uye) []uint32 {
+	confirmedNodeIDs := make([]uint32, 0, placement.kopya)
+	nextCandidate := 0
+	for {
+		missingCopies := placement.kopya - len(confirmedNodeIDs)
+		if missingCopies == 0 || len(candidates)-nextCandidate < missingCopies {
+			return confirmedNodeIDs
+		}
+		groupEnd := nextCandidate + missingCopies
+		groupConfirmed := placement.saveOnNodes(ctx, saveRequest, candidates[nextCandidate:groupEnd])
+		confirmedNodeIDs = append(confirmedNodeIDs, groupConfirmed...)
+		nextCandidate = groupEnd
+	}
+}
+
+// saveOnNodes sends the record to every node of one group at the same time,
+// one goroutine per node, waits until each node has confirmed, failed or
+// timed out, and returns the ids of the nodes that confirmed, in group
+// order. Each goroutine writes only its own entry of saveErrors, so no lock
+// is needed. The goroutines only read saveRequest, which gRPC allows.
+// Author: TASK-3
+// Time: O(g) for g nodes in the group, plus up to saveTimeout of waiting.
+// Space: O(g).
+// Syscalls: none of its own; see saveOnNode
+func (placement *ShardYerlesim) saveOnNodes(ctx context.Context, saveRequest *kumepb.KaydetIstek, groupNodes []Uye) []uint32 {
+	saveErrors := make([]error, len(groupNodes))
+	var saveCalls sync.WaitGroup
+	for position, node := range groupNodes {
+		saveCalls.Go(func() {
+			saveErrors[position] = placement.saveOnNode(ctx, saveRequest, node)
+		})
+	}
+	saveCalls.Wait()
+	confirmedNodeIDs := make([]uint32, 0, len(groupNodes))
+	for position, node := range groupNodes {
+		if saveErrors[position] == nil {
+			confirmedNodeIDs = append(confirmedNodeIDs, node.ID)
+		}
+	}
+	return confirmedNodeIDs
+}
+
+// saveOnNode sends one Kaydet to the node and waits at most saveTimeout for
+// its confirmation. The node confirms only after it fsynced the record. A
+// node the cluster does not know, a failed call and a timeout all return an
+// error, and the caller counts the node as failed.
+// Author: TASK-3
+// Time: O(1), plus up to saveTimeout of waiting.
+// Space: O(1).
+// Syscalls: none in this goroutine; gRPC's own goroutines write the request
+// to the node's socket and read the reply
+func (placement *ShardYerlesim) saveOnNode(ctx context.Context, saveRequest *kumepb.KaydetIstek, node Uye) error {
+	nodeClient, clientError := placement.kume.Istemci(node.ID)
+	if clientError != nil {
+		return clientError
+	}
+	saveContext, cancelSave := context.WithTimeout(ctx, saveTimeout)
+	defer cancelSave()
+	_, saveError := nodeClient.Kaydet(saveContext, saveRequest)
+	return saveError
 }
 
 // Getir returns the text of a record from one of the nodes that hold it.
-// Not written yet: it returns ErrYapilmadi.
+// First it looks the id up in the catalog: an id that is not there gives
+// ErrBulunamadi and no node is asked, even if a node holds a leftover copy
+// of a failed ADD. Then it asks the nodes the catalog lists, never the
+// shard map, one at a time in the order of liveFirst: the copies marked
+// CANLI first, then the ones marked OLU, because after a coordinator
+// restart every node is OLU for a few seconds although it is alive. The
+// first copy that sends back the record gives the answer. When no copy
+// does, the result is ErrErisilemez, also when every copy answered "not
+// found", because the catalog says the record exists.
 // Author: TASK-3
-// Time: O(1).
-// Space: O(1).
+// Time: O(n) for n known nodes, plus up to getTimeout for each copy tried.
+// Space: O(n) for the snapshot of the nodes.
+// Syscalls: none of its own; see readFromNode
+func (placement *ShardYerlesim) Getir(ctx context.Context, id uint64) (string, error) {
+	copyNodeIDs, isInCatalog := placement.recordCatalog.lookup(id)
+	if !isInCatalog {
+		return "", ErrBulunamadi
+	}
+	for _, nodeID := range liveFirst(copyNodeIDs, placement.kume.Uyeler()) {
+		if text, wasRead := placement.readFromNode(ctx, id, nodeID); wasRead {
+			return text, nil
+		}
+	}
+	return "", ErrErisilemez
+}
+
+// liveFirst returns the copies in the order Getir tries them: the nodes
+// marked CANLI first, then all the others, and inside each group the order
+// of the catalog stays. A node id that allNodes does not hold counts as not
+// live, so it comes last. allNodes must be one snapshot of Kume.Uyeler.
+// copyNodeIDs is the list of nodes that hold the record, as the catalog
+// gives it. With the copies [2, 4, 1] and node 4 marked OLU, the order is
+// [2, 1, 4].
+// Author: TASK-3
+// Time: O(c * n) for c copies and n known nodes.
+// Space: O(c) for the returned list.
 // Syscalls: none
-func (y *ShardYerlesim) Getir(ctx context.Context, id uint64) (string, error) {
-	return "", ErrYapilmadi
+func liveFirst(copyNodeIDs []uint32, allNodes []Uye) []uint32 {
+	liveCopies := make([]uint32, 0, len(copyNodeIDs))
+	otherCopies := make([]uint32, 0, len(copyNodeIDs))
+	for _, nodeID := range copyNodeIDs {
+		isLive := slices.ContainsFunc(allNodes, func(node Uye) bool {
+			return node.ID == nodeID && node.Canli
+		})
+		if isLive {
+			liveCopies = append(liveCopies, nodeID)
+		} else {
+			otherCopies = append(otherCopies, nodeID)
+		}
+	}
+	return append(liveCopies, otherCopies...)
+}
+
+// readFromNode asks one node for the record and waits at most getTimeout
+// for its answer. It returns the text and true only when the node sent the
+// record back. A node the cluster does not know, a failed call, a timeout
+// and a "not found" answer all return false, and Getir tries the next copy.
+// "Not found" counts as a failure because a restarted memory node is alive
+// but empty, while the next copy still has the record.
+// Author: TASK-3
+// Time: O(1), plus up to getTimeout of waiting.
+// Space: O(1) besides the returned text.
+// Syscalls: none in this goroutine; gRPC's own goroutines write the request
+// to the node's socket and read the reply
+func (placement *ShardYerlesim) readFromNode(ctx context.Context, id uint64, nodeID uint32) (string, bool) {
+	nodeClient, clientError := placement.kume.Istemci(nodeID)
+	if clientError != nil {
+		return "", false
+	}
+	getContext, cancelGet := context.WithTimeout(ctx, getTimeout)
+	defer cancelGet()
+	getReply, getError := nodeClient.Getir(getContext, &kumepb.GetirIstek{Id: id})
+	if getError != nil || !getReply.Bulundu {
+		return "", false
+	}
+	return getReply.Metin, true
 }
 
 // Sor returns the k records closest to the question vector v.
@@ -191,7 +454,7 @@ func (y *ShardYerlesim) Getir(ctx context.Context, id uint64) (string, error) {
 // Time: O(1).
 // Space: O(1).
 // Syscalls: none
-func (y *ShardYerlesim) Sor(ctx context.Context, v []byte, k int) ([]vektor.Sonuc, int, int, error) {
+func (placement *ShardYerlesim) Sor(ctx context.Context, questionVector []byte, resultCount int) ([]vektor.Sonuc, int, int, error) {
 	return nil, 0, 0, ErrYapilmadi
 }
 
@@ -200,6 +463,6 @@ func (y *ShardYerlesim) Sor(ctx context.Context, v []byte, k int) ([]vektor.Sonu
 // Time: O(1).
 // Space: O(1).
 // Syscalls: none
-func (y *ShardYerlesim) Toplam() int {
-	return int(y.recordCatalog.count())
+func (placement *ShardYerlesim) Toplam() int {
+	return int(placement.recordCatalog.count())
 }

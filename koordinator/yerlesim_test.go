@@ -1,17 +1,24 @@
 // File: koordinator/yerlesim_test.go
 // Author: TASK-3
 // Purpose: Tests for ShardYerlesim: the id to shard and shard to node
-//   functions, the balance over 10,000 ids, the constructor, and restarting
-//   the coordinator. It also holds the helper that starts storage nodes
-//   inside the test process; they speak real gRPC on a local port and keep
-//   their records in memory.
+//   functions, the balance over 10,000 ids, the constructor, restarting
+//   the coordinator, the order in which Ekle tries the nodes, Ekle itself
+//   with working, stopped and hanging nodes, the order in which Getir
+//   tries the copies, and Getir itself with stopped, empty, hanging and
+//   OLU copies. It also holds the helper that starts storage nodes inside
+//   the test process; they speak real gRPC on a local port and keep their
+//   records in memory.
 // Imports:
-//   - context: Background for the calls to the cluster and the nodes
+//   - context: Background for the calls to the cluster and the nodes,
+//     Context for the hanging node
+//   - errors: Is to check the errors of Ekle and Getir
 //   - net: Listen on a free local port for each node
-//   - slices: Equal to compare lists of node ids
-//   - sync: OnceFunc so that a node can be stopped twice safely
+//   - slices: Equal and Contains for lists of node ids
+//   - sync: OnceFunc so that a node can be stopped twice safely, WaitGroup
+//     for simultaneous ADDs
 //   - testing: T for the tests
-//   - time: NewTicker for the heartbeats
+//   - time: NewTicker for the heartbeats, Now and Since to time an ADD and
+//     a GET
 //   - google.golang.org/grpc: NewServer for the nodes
 //   - vektordeposu/dugum: Sunucu and BellekDepo, the node under the gRPC server
 //   - vektordeposu/kumepb: the gRPC messages and RegisterDugumServer
@@ -23,6 +30,7 @@ package koordinator
 
 import (
 	"context"
+	"errors"
 	"net"
 	"slices"
 	"sync"
@@ -76,21 +84,73 @@ func startTestNodes(testState *testing.T, cluster *Kume, nodeCount int) []*testN
 	return nodes
 }
 
-// startTestNode starts one storage node, adds it to the cluster and
-// registers the cleanup that stops it.
+// startTestNode starts one normal storage node, which keeps its records in
+// memory.
+// Author: TASK-3
+// Time: O(1).
+// Space: O(1).
+// Syscalls: those of serveTestNode
+func startTestNode(testState *testing.T, cluster *Kume) *testNode {
+	testState.Helper()
+	store := dugum.YeniBellekDepo()
+	return serveTestNode(testState, cluster, &dugum.Sunucu{Depo: store}, store)
+}
+
+// hangingNodeServer is a node that accepts a Kaydet or a Getir and never
+// answers it, like a frozen process. The call ends only when the caller
+// gives up.
+// Author: TASK-3
+type hangingNodeServer struct {
+	// UnimplementedDugumServer answers every other call with an error.
+	kumepb.UnimplementedDugumServer
+}
+
+// Kaydet waits until the caller's time limit ends and returns its error.
+// Author: TASK-3
+// Time: O(1), plus the caller's time limit.
+// Space: O(1).
+// Syscalls: none
+func (server *hangingNodeServer) Kaydet(ctx context.Context, _ *kumepb.KaydetIstek) (*kumepb.KaydetCevap, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+// Getir waits until the caller's time limit ends and returns its error.
+// Author: TASK-3
+// Time: O(1), plus the caller's time limit.
+// Space: O(1).
+// Syscalls: none
+func (server *hangingNodeServer) Getir(ctx context.Context, _ *kumepb.GetirIstek) (*kumepb.GetirCevap, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+// startHangingTestNode starts a node that never answers a Kaydet or a
+// Getir. It is still CANLI, because it sends heartbeats.
+// Author: TASK-3
+// Time: O(1).
+// Space: O(1).
+// Syscalls: those of serveTestNode
+func startHangingTestNode(testState *testing.T, cluster *Kume) *testNode {
+	testState.Helper()
+	return serveTestNode(testState, cluster, &hangingNodeServer{}, dugum.YeniBellekDepo())
+}
+
+// serveTestNode serves nodeServer over gRPC on a free local port, adds the
+// node to the cluster and registers the cleanup that stops it. store gives
+// the record count of the heartbeats.
 // Author: TASK-3
 // Time: O(1).
 // Space: O(1).
 // Syscalls: socket, bind, listen and those of Kume.UyeOl
-func startTestNode(testState *testing.T, cluster *Kume) *testNode {
+func serveTestNode(testState *testing.T, cluster *Kume, nodeServer kumepb.DugumServer, store *dugum.BellekDepo) *testNode {
 	testState.Helper()
 	listener, listenError := net.Listen("tcp", "127.0.0.1:0")
 	if listenError != nil {
 		testState.Fatal(listenError)
 	}
-	store := dugum.YeniBellekDepo()
 	server := grpc.NewServer()
-	kumepb.RegisterDugumServer(server, &dugum.Sunucu{Depo: store})
+	kumepb.RegisterDugumServer(server, nodeServer)
 	go func() { _ = server.Serve(listener) }()
 
 	stopHeartbeats := make(chan struct{})
@@ -380,5 +440,554 @@ func TestTestNodesStoreRecords(testState *testing.T) {
 	nodes[0].stop()
 	if _, readError := client.Getir(context.Background(), &kumepb.GetirIstek{Id: 7}); readError == nil {
 		testState.Fatal("a stopped node still answered")
+	}
+}
+
+// makeLiveNodeList returns a node list with the ids 1 to nodeCount, all
+// CANLI except the ones in deadNodeIDs.
+// Author: TASK-3
+// Time: O(n * d) for n nodes and d dead nodes.
+// Space: O(n).
+// Syscalls: none
+func makeLiveNodeList(nodeCount int, deadNodeIDs ...uint32) []Uye {
+	nodes := makeNodeList(nodeCount)
+	for position := range nodes {
+		nodes[position].Canli = !slices.Contains(deadNodeIDs, nodes[position].ID)
+	}
+	return nodes
+}
+
+// idPlacedOn returns the smallest id that the shard map puts on the node, so
+// that a test can make that node fail during the ADD of the id.
+// Author: TASK-3
+// Time: O(i * n) for i ids tried and n nodes.
+// Space: O(r) for r copies.
+// Syscalls: none
+func idPlacedOn(testState *testing.T, cluster *Kume, nodeID uint32, replicaCount int) uint64 {
+	testState.Helper()
+	for id := range uint64(10_000) {
+		if slices.Contains(nodeIDsOf(nodesOfShard(shardOf(id), cluster.Uyeler(), replicaCount)), nodeID) {
+			return id
+		}
+	}
+	testState.Fatalf("no id is placed on node %d", nodeID)
+	return 0
+}
+
+// idNotPlacedOn returns the smallest id that the shard map does not put on
+// the node, so that a test can make the map's nodes fail and check that the
+// node was left alone.
+// Author: TASK-3
+// Time: O(i * n) for i ids tried and n nodes.
+// Space: O(r) for r copies.
+// Syscalls: none
+func idNotPlacedOn(testState *testing.T, cluster *Kume, nodeID uint32, replicaCount int) uint64 {
+	testState.Helper()
+	for id := range uint64(10_000) {
+		if !slices.Contains(nodeIDsOf(nodesOfShard(shardOf(id), cluster.Uyeler(), replicaCount)), nodeID) {
+			return id
+		}
+	}
+	testState.Fatalf("every id is placed on node %d", nodeID)
+	return 0
+}
+
+// testVector returns a vector of the size that a node accepts.
+// Author: TASK-3
+// Time: O(1); always 1536 bytes.
+// Space: O(1).
+// Syscalls: none
+func testVector() []byte {
+	return make([]byte, vektor.Bayt)
+}
+
+// TestBackupOrder checks where the backup list starts, that it wraps
+// around, that it holds only live nodes, and that no live node gives an
+// empty list. All cases have 5 known nodes.
+// Author: TASK-3
+func TestBackupOrder(testState *testing.T) {
+	testCases := []struct {
+		name        string
+		shard       int
+		deadNodeIDs []uint32
+		wantedIDs   []uint32
+	}{
+		{"shard 0 starts at the first node", 0, nil, []uint32{1, 2, 3, 4, 5}},
+		{"shard 5 starts at the second node", 5, nil, []uint32{2, 3, 4, 5, 1}},
+		{"shard 27 wraps to the first node", 27, nil, []uint32{1, 2, 3, 4, 5}},
+		{"a dead node is left out", 10, []uint32{3}, []uint32{4, 5, 1, 2}},
+		{"no live node", 3, []uint32{1, 2, 3, 4, 5}, []uint32{}},
+	}
+	for _, testCase := range testCases {
+		testState.Run(testCase.name, func(subtestState *testing.T) {
+			liveNodes := liveNodesOf(makeLiveNodeList(5, testCase.deadNodeIDs...))
+			if backupIDs := nodeIDsOf(backupOrder(testCase.shard, 5, liveNodes)); !slices.Equal(backupIDs, testCase.wantedIDs) {
+				subtestState.Errorf("got nodes %v, want %v", backupIDs, testCase.wantedIDs)
+			}
+		})
+	}
+}
+
+// TestCandidateNodes checks the order in which Ekle tries the nodes: the live
+// map nodes first, then the backups, every live node once, and never a node
+// marked OLU. All cases have 5 known nodes and R = 2.
+// Author: TASK-3
+func TestCandidateNodes(testState *testing.T) {
+	testCases := []struct {
+		name        string
+		shard       int
+		deadNodeIDs []uint32
+		wantedIDs   []uint32
+	}{
+		{"all live", 3, nil, []uint32{4, 5, 1, 2, 3}},
+		{"backups start further on", 8, nil, []uint32{4, 5, 2, 3, 1}},
+		{"second map node dead", 3, []uint32{4}, []uint32{5, 1, 2, 3}},
+		{"first map node dead", 4, []uint32{5}, []uint32{1, 2, 3, 4}},
+		{"no live node", 3, []uint32{1, 2, 3, 4, 5}, []uint32{}},
+	}
+	for _, testCase := range testCases {
+		testState.Run(testCase.name, func(subtestState *testing.T) {
+			candidates := candidateNodes(testCase.shard, makeLiveNodeList(5, testCase.deadNodeIDs...), 2)
+			if candidateIDs := nodeIDsOf(candidates); !slices.Equal(candidateIDs, testCase.wantedIDs) {
+				subtestState.Errorf("got nodes %v, want %v", candidateIDs, testCase.wantedIDs)
+			}
+		})
+	}
+}
+
+// TestEkleStoresTheRecordOnRNodes adds one record with every node working and
+// checks that exactly the map's nodes hold it and that the catalog lists them.
+// Author: TASK-3
+func TestEkleStoresTheRecordOnRNodes(testState *testing.T) {
+	const recordID = 42
+	dataDirectory := testState.TempDir()
+	cluster := newTestCluster(testState, dataDirectory)
+	nodes := startTestNodes(testState, cluster, 5)
+	placement := openTestPlacement(testState, cluster, 2, dataDirectory)
+	if addError := placement.Ekle(context.Background(), recordID, "hello", testVector()); addError != nil {
+		testState.Fatal(addError)
+	}
+	mapNodeIDs := nodeIDsOf(nodesOfShard(shardOf(recordID), cluster.Uyeler(), 2))
+	if catalogNodeIDs, found := placement.recordCatalog.lookup(recordID); !found || !slices.Equal(catalogNodeIDs, mapNodeIDs) {
+		testState.Fatalf("the catalog has found=%v, nodes %v; want nodes %v", found, catalogNodeIDs, mapNodeIDs)
+	}
+	for _, node := range nodes {
+		text, found, _ := node.store.Getir(recordID)
+		if shouldHold := slices.Contains(mapNodeIDs, node.nodeID); found != shouldHold || (found && text != "hello") {
+			testState.Errorf("node %d has found=%v, text %q; want found=%v", node.nodeID, found, text, shouldHold)
+		}
+	}
+}
+
+// TestEkleRefusesAKnownID checks that a second ADD of the same id gets ErrVar
+// and leaves one record in the catalog.
+// Author: TASK-3
+func TestEkleRefusesAKnownID(testState *testing.T) {
+	dataDirectory := testState.TempDir()
+	cluster := newTestCluster(testState, dataDirectory)
+	startTestNodes(testState, cluster, 3)
+	placement := openTestPlacement(testState, cluster, 2, dataDirectory)
+	if addError := placement.Ekle(context.Background(), 7, "hello", testVector()); addError != nil {
+		testState.Fatal(addError)
+	}
+	if addError := placement.Ekle(context.Background(), 7, "hello again", testVector()); !errors.Is(addError, ErrVar) {
+		testState.Fatalf("the second ADD returned %v, want ErrVar", addError)
+	}
+	if total := placement.Toplam(); total != 1 {
+		testState.Fatalf("Toplam is %d, want 1", total)
+	}
+}
+
+// TestEkleLetsOneOfManySimultaneousAddsWin sends 20 ADDs of one id at the
+// same time and checks that exactly one succeeds and the others get ErrVar.
+// Author: TASK-3
+func TestEkleLetsOneOfManySimultaneousAddsWin(testState *testing.T) {
+	const addCount = 20
+	dataDirectory := testState.TempDir()
+	cluster := newTestCluster(testState, dataDirectory)
+	startTestNodes(testState, cluster, 3)
+	placement := openTestPlacement(testState, cluster, 2, dataDirectory)
+	addErrors := make([]error, addCount)
+	var adds sync.WaitGroup
+	for position := range addCount {
+		adds.Go(func() {
+			addErrors[position] = placement.Ekle(context.Background(), 7, "hello", testVector())
+		})
+	}
+	adds.Wait()
+	successCount := 0
+	for _, addError := range addErrors {
+		if addError == nil {
+			successCount++
+		} else if !errors.Is(addError, ErrVar) {
+			testState.Errorf("an ADD returned %v, want nil or ErrVar", addError)
+		}
+	}
+	if successCount != 1 || placement.Toplam() != 1 {
+		testState.Fatalf("%d ADDs succeeded and Toplam is %d, want 1 and 1", successCount, placement.Toplam())
+	}
+}
+
+// TestEkleReplacesAStoppedNode stops one of the map's nodes, which stays
+// CANLI until its heartbeats are missed, and checks that a backup node gets
+// the copy in its place.
+// Author: TASK-3
+func TestEkleReplacesAStoppedNode(testState *testing.T) {
+	dataDirectory := testState.TempDir()
+	cluster := newTestCluster(testState, dataDirectory)
+	stoppedNode := startTestNodes(testState, cluster, 4)[0]
+	placement := openTestPlacement(testState, cluster, 2, dataDirectory)
+	recordID := idPlacedOn(testState, cluster, stoppedNode.nodeID, 2)
+	stoppedNode.stop()
+	if member, _ := cluster.Uye(stoppedNode.nodeID); !member.Canli {
+		testState.Fatal("the stopped node is already OLU; the test needs it CANLI")
+	}
+	if addError := placement.Ekle(context.Background(), recordID, "hello", testVector()); addError != nil {
+		testState.Fatal(addError)
+	}
+	catalogNodeIDs, found := placement.recordCatalog.lookup(recordID)
+	if !found || len(catalogNodeIDs) != 2 || slices.Contains(catalogNodeIDs, stoppedNode.nodeID) {
+		testState.Fatalf("the catalog has found=%v, nodes %v; want 2 nodes without node %d", found, catalogNodeIDs, stoppedNode.nodeID)
+	}
+}
+
+// TestEkleGivesUpWithTooFewLiveNodes checks that with fewer live nodes than R
+// the ADD fails before anything is sent, and that the id can be added later,
+// which shows that the reservation was ended.
+// Author: TASK-3
+func TestEkleGivesUpWithTooFewLiveNodes(testState *testing.T) {
+	dataDirectory := testState.TempDir()
+	cluster := newTestCluster(testState, dataDirectory)
+	onlyNode := startTestNode(testState, cluster)
+	placement := openTestPlacement(testState, cluster, 2, dataDirectory)
+	if addError := placement.Ekle(context.Background(), 7, "hello", testVector()); !errors.Is(addError, ErrYetersizKopya) {
+		testState.Fatalf("the ADD returned %v, want ErrYetersizKopya", addError)
+	}
+	if recordCount := onlyNode.store.Sayi(); recordCount != 0 || placement.Toplam() != 0 {
+		testState.Fatalf("the node holds %d records and Toplam is %d, want 0 and 0", recordCount, placement.Toplam())
+	}
+	startTestNode(testState, cluster)
+	if addError := placement.Ekle(context.Background(), 7, "hello", testVector()); addError != nil {
+		testState.Fatalf("the ADD with enough nodes returned %v, want nil", addError)
+	}
+}
+
+// TestEkleGivesUpWhenTooFewNodesConfirm stops one of two nodes with R = 2, so
+// only one copy can be made. The ADD must fail without a catalog record; the
+// working node keeps its copy, a known and harmless leftover. With a third
+// node the same id is then added.
+// Author: TASK-3
+func TestEkleGivesUpWhenTooFewNodesConfirm(testState *testing.T) {
+	dataDirectory := testState.TempDir()
+	cluster := newTestCluster(testState, dataDirectory)
+	nodes := startTestNodes(testState, cluster, 2)
+	placement := openTestPlacement(testState, cluster, 2, dataDirectory)
+	nodes[1].stop()
+	if addError := placement.Ekle(context.Background(), 7, "hello", testVector()); !errors.Is(addError, ErrYetersizKopya) {
+		testState.Fatalf("the ADD returned %v, want ErrYetersizKopya", addError)
+	}
+	if recordCount := nodes[0].store.Sayi(); recordCount != 1 || placement.Toplam() != 0 {
+		testState.Fatalf("the working node holds %d records and Toplam is %d, want 1 and 0", recordCount, placement.Toplam())
+	}
+	startTestNode(testState, cluster)
+	if addError := placement.Ekle(context.Background(), 7, "hello", testVector()); addError != nil {
+		testState.Fatalf("the ADD with a third node returned %v, want nil", addError)
+	}
+}
+
+// TestEkleStopsWhenTooFewCandidatesAreLeft has three nodes and R = 2, and
+// stops both map nodes of an id while they are still CANLI. After both fail,
+// one candidate is left for two missing copies, so R can no longer be
+// reached: the ADD must return ErrYetersizKopya without sending the record
+// to the third node.
+// Author: TASK-3
+func TestEkleStopsWhenTooFewCandidatesAreLeft(testState *testing.T) {
+	dataDirectory := testState.TempDir()
+	cluster := newTestCluster(testState, dataDirectory)
+	nodes := startTestNodes(testState, cluster, 3)
+	placement := openTestPlacement(testState, cluster, 2, dataDirectory)
+	untouchedNode := nodes[2]
+	recordID := idNotPlacedOn(testState, cluster, untouchedNode.nodeID, 2)
+	for _, stoppedNode := range nodes[:2] {
+		stoppedNode.stop()
+		if member, _ := cluster.Uye(stoppedNode.nodeID); !member.Canli {
+			testState.Fatal("a stopped node is already OLU; the test needs it CANLI")
+		}
+	}
+	if addError := placement.Ekle(context.Background(), recordID, "hello", testVector()); !errors.Is(addError, ErrYetersizKopya) {
+		testState.Fatalf("the ADD returned %v, want ErrYetersizKopya", addError)
+	}
+	if recordCount := untouchedNode.store.Sayi(); recordCount != 0 || placement.Toplam() != 0 {
+		testState.Fatalf("the third node holds %d records and Toplam is %d, want 0 and 0", recordCount, placement.Toplam())
+	}
+}
+
+// TestEkleGivesUpOnAHangingNodeAfterSaveTimeout puts a record on a node that
+// never answers and checks that the ADD waits saveTimeout for it, not
+// longer, and then stores the copy on a backup node.
+// Author: TASK-3
+func TestEkleGivesUpOnAHangingNodeAfterSaveTimeout(testState *testing.T) {
+	dataDirectory := testState.TempDir()
+	cluster := newTestCluster(testState, dataDirectory)
+	startTestNodes(testState, cluster, 2)
+	hangingNode := startHangingTestNode(testState, cluster)
+	placement := openTestPlacement(testState, cluster, 2, dataDirectory)
+	recordID := idPlacedOn(testState, cluster, hangingNode.nodeID, 2)
+	startTime := time.Now()
+	if addError := placement.Ekle(context.Background(), recordID, "hello", testVector()); addError != nil {
+		testState.Fatal(addError)
+	}
+	if addDuration := time.Since(startTime); addDuration < saveTimeout || addDuration > saveTimeout+2*time.Second {
+		testState.Errorf("the ADD took %v, want about %v", addDuration, saveTimeout)
+	}
+	catalogNodeIDs, found := placement.recordCatalog.lookup(recordID)
+	if !found || len(catalogNodeIDs) != 2 || slices.Contains(catalogNodeIDs, hangingNode.nodeID) {
+		testState.Fatalf("the catalog has found=%v, nodes %v; want 2 nodes without node %d", found, catalogNodeIDs, hangingNode.nodeID)
+	}
+}
+
+// storeOnTestNode puts a record straight into the store of one test node,
+// without the coordinator, so that a Getir test decides which node holds
+// which text.
+// Author: TASK-3
+// Time: O(1).
+// Space: O(t) for a text of t bytes.
+// Syscalls: none
+func storeOnTestNode(testState *testing.T, node *testNode, id uint64, text string) {
+	testState.Helper()
+	if saveError := node.store.Kaydet(id, text, testVector()); saveError != nil {
+		testState.Fatal(saveError)
+	}
+}
+
+// commitTestRecord writes the id to the catalog with the given nodes, in
+// the given order, as Ekle does after R confirmations. A Getir test uses it
+// to choose which copy comes first.
+// Author: TASK-3
+// Time: O(1).
+// Space: O(1).
+// Syscalls: pwrite64 and fsync through catalog.commit
+func commitTestRecord(testState *testing.T, placement *ShardYerlesim, id uint64, nodes ...*testNode) {
+	testState.Helper()
+	if reserveError := placement.recordCatalog.reserve(id); reserveError != nil {
+		testState.Fatal(reserveError)
+	}
+	nodeIDs := make([]uint32, 0, len(nodes))
+	for _, node := range nodes {
+		nodeIDs = append(nodeIDs, node.nodeID)
+	}
+	if commitError := placement.recordCatalog.commit(id, nodeIDs); commitError != nil {
+		testState.Fatal(commitError)
+	}
+}
+
+// restartTestCluster opens a second Kume on dataDirectory, like a
+// coordinator that was restarted: it knows every node from uyeler.txt but
+// counts them all as OLU, because the running test nodes send their
+// heartbeats to the first Kume. It gets one heartbeat for each node in
+// liveNodes, which makes only those CANLI.
+// Author: TASK-3
+// Time: O(n) for n nodes in uyeler.txt.
+// Space: O(n).
+// Syscalls: those of YeniKume
+func restartTestCluster(testState *testing.T, dataDirectory string, liveNodes ...*testNode) *Kume {
+	testState.Helper()
+	restartedCluster := newTestCluster(testState, dataDirectory)
+	for _, node := range liveNodes {
+		_, _ = restartedCluster.KalpAtisi(context.Background(), &kumepb.KalpAtisiIstek{DugumId: node.nodeID})
+	}
+	return restartedCluster
+}
+
+// TestLiveFirst checks the order in which Getir tries the copies: the
+// CANLI ones first, then the others, with the catalog order kept inside
+// each group. All cases have 5 known nodes.
+// Author: TASK-3
+func TestLiveFirst(testState *testing.T) {
+	testCases := []struct {
+		name        string
+		copyNodeIDs []uint32
+		deadNodeIDs []uint32
+		wantedIDs   []uint32
+	}{
+		{"all live keeps the catalog order", []uint32{4, 2}, nil, []uint32{4, 2}},
+		{"an OLU copy goes last", []uint32{2, 4, 1}, []uint32{4}, []uint32{2, 1, 4}},
+		{"an unknown node goes last", []uint32{9, 3}, nil, []uint32{3, 9}},
+		{"all OLU keeps the catalog order", []uint32{3, 1}, []uint32{1, 3}, []uint32{3, 1}},
+	}
+	for _, testCase := range testCases {
+		testState.Run(testCase.name, func(subtestState *testing.T) {
+			orderedIDs := liveFirst(testCase.copyNodeIDs, makeLiveNodeList(5, testCase.deadNodeIDs...))
+			if !slices.Equal(orderedIDs, testCase.wantedIDs) {
+				subtestState.Errorf("got nodes %v, want %v", orderedIDs, testCase.wantedIDs)
+			}
+		})
+	}
+}
+
+// TestGetirReadsTheRecord adds a record with Ekle and reads it back.
+// Author: TASK-3
+func TestGetirReadsTheRecord(testState *testing.T) {
+	dataDirectory := testState.TempDir()
+	cluster := newTestCluster(testState, dataDirectory)
+	startTestNodes(testState, cluster, 5)
+	placement := openTestPlacement(testState, cluster, 2, dataDirectory)
+	if addError := placement.Ekle(context.Background(), 42, "hello", testVector()); addError != nil {
+		testState.Fatal(addError)
+	}
+	if text, getError := placement.Getir(context.Background(), 42); getError != nil || text != "hello" {
+		testState.Fatalf("Getir returned %q and %v, want \"hello\"", text, getError)
+	}
+}
+
+// TestGetirRefusesAnIDNotInTheCatalog checks that Getir gives
+// ErrBulunamadi for an id that a node holds as a leftover of a failed ADD,
+// and for an id whose ADD is still running (only reserved).
+// Author: TASK-3
+func TestGetirRefusesAnIDNotInTheCatalog(testState *testing.T) {
+	const leftoverID, reservedID = 7, 8
+	dataDirectory := testState.TempDir()
+	cluster := newTestCluster(testState, dataDirectory)
+	node := startTestNode(testState, cluster)
+	placement := openTestPlacement(testState, cluster, 1, dataDirectory)
+	storeOnTestNode(testState, node, leftoverID, "leftover")
+	if reserveError := placement.recordCatalog.reserve(reservedID); reserveError != nil {
+		testState.Fatal(reserveError)
+	}
+	for _, id := range []uint64{leftoverID, reservedID} {
+		if text, getError := placement.Getir(context.Background(), id); !errors.Is(getError, ErrBulunamadi) {
+			testState.Errorf("id %d: Getir returned %q and %v, want ErrBulunamadi", id, text, getError)
+		}
+	}
+}
+
+// TestGetirSkipsAStoppedCopy stops the first copy, which stays CANLI until
+// its heartbeats are missed, and checks that the second copy answers.
+// Author: TASK-3
+func TestGetirSkipsAStoppedCopy(testState *testing.T) {
+	dataDirectory := testState.TempDir()
+	cluster := newTestCluster(testState, dataDirectory)
+	nodes := startTestNodes(testState, cluster, 2)
+	placement := openTestPlacement(testState, cluster, 2, dataDirectory)
+	for _, node := range nodes {
+		storeOnTestNode(testState, node, 7, "hello")
+	}
+	commitTestRecord(testState, placement, 7, nodes[0], nodes[1])
+	nodes[0].stop()
+	if member, _ := cluster.Uye(nodes[0].nodeID); !member.Canli {
+		testState.Fatal("the stopped node is already OLU; the test needs it CANLI")
+	}
+	if text, getError := placement.Getir(context.Background(), 7); getError != nil || text != "hello" {
+		testState.Fatalf("Getir returned %q and %v, want \"hello\"", text, getError)
+	}
+}
+
+// TestGetirSkipsACopyThatLostTheRecord gives the first copy an empty store,
+// like a memory node after a restart, and checks that its "not found" makes
+// Getir ask the second copy.
+// Author: TASK-3
+func TestGetirSkipsACopyThatLostTheRecord(testState *testing.T) {
+	dataDirectory := testState.TempDir()
+	cluster := newTestCluster(testState, dataDirectory)
+	nodes := startTestNodes(testState, cluster, 2)
+	placement := openTestPlacement(testState, cluster, 2, dataDirectory)
+	storeOnTestNode(testState, nodes[1], 7, "hello")
+	commitTestRecord(testState, placement, 7, nodes[0], nodes[1])
+	if text, getError := placement.Getir(context.Background(), 7); getError != nil || text != "hello" {
+		testState.Fatalf("Getir returned %q and %v, want \"hello\"", text, getError)
+	}
+}
+
+// TestGetirGivesUpOnAHangingCopyAfterGetTimeout makes the first copy a node
+// that never answers and checks that Getir waits getTimeout for it, not
+// longer, and then reads the second copy.
+// Author: TASK-3
+func TestGetirGivesUpOnAHangingCopyAfterGetTimeout(testState *testing.T) {
+	dataDirectory := testState.TempDir()
+	cluster := newTestCluster(testState, dataDirectory)
+	hangingNode := startHangingTestNode(testState, cluster)
+	workingNode := startTestNode(testState, cluster)
+	placement := openTestPlacement(testState, cluster, 2, dataDirectory)
+	storeOnTestNode(testState, workingNode, 7, "hello")
+	commitTestRecord(testState, placement, 7, hangingNode, workingNode)
+	startTime := time.Now()
+	if text, getError := placement.Getir(context.Background(), 7); getError != nil || text != "hello" {
+		testState.Fatalf("Getir returned %q and %v, want \"hello\"", text, getError)
+	}
+	if getDuration := time.Since(startTime); getDuration < getTimeout || getDuration > getTimeout+time.Second {
+		testState.Errorf("the GET took %v, want about %v", getDuration, getTimeout)
+	}
+}
+
+// TestGetirTriesLiveCopiesFirst lists an OLU node before a CANLI node in the
+// catalog and gives each its own text, so the answer shows which copy was
+// read: it must be the CANLI one.
+// Author: TASK-3
+func TestGetirTriesLiveCopiesFirst(testState *testing.T) {
+	dataDirectory := testState.TempDir()
+	nodes := startTestNodes(testState, newTestCluster(testState, dataDirectory), 2)
+	oluNode, liveNode := nodes[0], nodes[1]
+	placement := openTestPlacement(testState, restartTestCluster(testState, dataDirectory, liveNode), 2, dataDirectory)
+	storeOnTestNode(testState, oluNode, 7, "from the OLU node")
+	storeOnTestNode(testState, liveNode, 7, "from the CANLI node")
+	commitTestRecord(testState, placement, 7, oluNode, liveNode)
+	if text, getError := placement.Getir(context.Background(), 7); getError != nil || text != "from the CANLI node" {
+		testState.Fatalf("Getir returned %q and %v, want the text of the CANLI node", text, getError)
+	}
+}
+
+// TestGetirReadsAnOLUCopy restarts the coordinator's cluster, so every node
+// is OLU although it runs, as in the first seconds after a restart (T4),
+// and checks that Getir still reads the record.
+// Author: TASK-3
+func TestGetirReadsAnOLUCopy(testState *testing.T) {
+	dataDirectory := testState.TempDir()
+	nodes := startTestNodes(testState, newTestCluster(testState, dataDirectory), 2)
+	restartedCluster := restartTestCluster(testState, dataDirectory)
+	if liveCount := len(restartedCluster.CanliUyeler()); liveCount != 0 {
+		testState.Fatalf("%d nodes are live right after the restart, want 0", liveCount)
+	}
+	placement := openTestPlacement(testState, restartedCluster, 2, dataDirectory)
+	for _, node := range nodes {
+		storeOnTestNode(testState, node, 7, "hello")
+	}
+	commitTestRecord(testState, placement, 7, nodes[0], nodes[1])
+	if text, getError := placement.Getir(context.Background(), 7); getError != nil || text != "hello" {
+		testState.Fatalf("Getir returned %q and %v, want \"hello\"", text, getError)
+	}
+}
+
+// TestGetirFailsWhenNoCopyAnswers stops both copies and checks that Getir
+// gives ErrErisilemez.
+// Author: TASK-3
+func TestGetirFailsWhenNoCopyAnswers(testState *testing.T) {
+	dataDirectory := testState.TempDir()
+	cluster := newTestCluster(testState, dataDirectory)
+	nodes := startTestNodes(testState, cluster, 2)
+	placement := openTestPlacement(testState, cluster, 2, dataDirectory)
+	for _, node := range nodes {
+		storeOnTestNode(testState, node, 7, "hello")
+	}
+	commitTestRecord(testState, placement, 7, nodes[0], nodes[1])
+	for _, node := range nodes {
+		node.stop()
+	}
+	if text, getError := placement.Getir(context.Background(), 7); !errors.Is(getError, ErrErisilemez) {
+		testState.Fatalf("Getir returned %q and %v, want ErrErisilemez", text, getError)
+	}
+}
+
+// TestGetirFailsWhenEveryCopyLostTheRecord gives both copies an empty
+// store: they answer "not found", but the catalog has the id, so Getir must
+// give ErrErisilemez, not ErrBulunamadi.
+// Author: TASK-3
+func TestGetirFailsWhenEveryCopyLostTheRecord(testState *testing.T) {
+	dataDirectory := testState.TempDir()
+	cluster := newTestCluster(testState, dataDirectory)
+	nodes := startTestNodes(testState, cluster, 2)
+	placement := openTestPlacement(testState, cluster, 2, dataDirectory)
+	commitTestRecord(testState, placement, 7, nodes[0], nodes[1])
+	if text, getError := placement.Getir(context.Background(), 7); !errors.Is(getError, ErrErisilemez) {
+		testState.Fatalf("Getir returned %q and %v, want ErrErisilemez", text, getError)
 	}
 }
