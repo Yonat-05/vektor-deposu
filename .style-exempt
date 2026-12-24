@@ -32,7 +32,6 @@ koordinator/kume.go
 koordinator/protokol.go
 koordinator/sunucu.go
 koordinator/uretici.go
-koordinator/yerlesim.go
 kume.conf
 proto/kume.proto
 scripts/dil-modeli.sh

@@ -44,7 +44,6 @@ formatters:
       - ^koordinator/protokol\.go$
       - ^koordinator/sunucu\.go$
       - ^koordinator/uretici\.go$
-      - ^koordinator/yerlesim\.go$
       - ^vektor/vektor\.go$
 
 linters:
@@ -59,6 +58,9 @@ linters:
   settings:
     misspell:
       locale: US
+      # Adres is a field of the template's gRPC messages; it cannot be renamed.
+      ignore-rules:
+        - adres
     nolintlint:
       require-explanation: true
       require-specific: true
