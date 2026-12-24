@@ -2,20 +2,23 @@
 // Author: TASK-3
 // Purpose: Tests for ShardYerlesim: the id to shard and shard to node
 //   functions, the balance over 10,000 ids, the constructor, restarting
-//   the coordinator, the order in which Ekle tries the nodes, and Ekle
-//   itself with working, stopped and hanging nodes. It also holds the
-//   helper that starts storage nodes inside the test process; they speak
-//   real gRPC on a local port and keep their records in memory.
+//   the coordinator, the order in which Ekle tries the nodes, Ekle itself
+//   with working, stopped and hanging nodes, the order in which Getir
+//   tries the copies, and Getir itself with stopped, empty, hanging and
+//   OLU copies. It also holds the helper that starts storage nodes inside
+//   the test process; they speak real gRPC on a local port and keep their
+//   records in memory.
 // Imports:
 //   - context: Background for the calls to the cluster and the nodes,
 //     Context for the hanging node
-//   - errors: Is to check the errors of Ekle
+//   - errors: Is to check the errors of Ekle and Getir
 //   - net: Listen on a free local port for each node
 //   - slices: Equal and Contains for lists of node ids
 //   - sync: OnceFunc so that a node can be stopped twice safely, WaitGroup
 //     for simultaneous ADDs
 //   - testing: T for the tests
-//   - time: NewTicker for the heartbeats, Now and Since to time an ADD
+//   - time: NewTicker for the heartbeats, Now and Since to time an ADD and
+//     a GET
 //   - google.golang.org/grpc: NewServer for the nodes
 //   - vektordeposu/dugum: Sunucu and BellekDepo, the node under the gRPC server
 //   - vektordeposu/kumepb: the gRPC messages and RegisterDugumServer
@@ -93,8 +96,9 @@ func startTestNode(testState *testing.T, cluster *Kume) *testNode {
 	return serveTestNode(testState, cluster, &dugum.Sunucu{Depo: store}, store)
 }
 
-// hangingNodeServer is a node that accepts a Kaydet and never answers it,
-// like a frozen process. The call ends only when the caller gives up.
+// hangingNodeServer is a node that accepts a Kaydet or a Getir and never
+// answers it, like a frozen process. The call ends only when the caller
+// gives up.
 // Author: TASK-3
 type hangingNodeServer struct {
 	// UnimplementedDugumServer answers every other call with an error.
@@ -111,8 +115,18 @@ func (server *hangingNodeServer) Kaydet(ctx context.Context, _ *kumepb.KaydetIst
 	return nil, ctx.Err()
 }
 
-// startHangingTestNode starts a node that never answers a Kaydet. It is
-// still CANLI, because it sends heartbeats.
+// Getir waits until the caller's time limit ends and returns its error.
+// Author: TASK-3
+// Time: O(1), plus the caller's time limit.
+// Space: O(1).
+// Syscalls: none
+func (server *hangingNodeServer) Getir(ctx context.Context, _ *kumepb.GetirIstek) (*kumepb.GetirCevap, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+// startHangingTestNode starts a node that never answers a Kaydet or a
+// Getir. It is still CANLI, because it sends heartbeats.
 // Author: TASK-3
 // Time: O(1).
 // Space: O(1).
@@ -729,5 +743,251 @@ func TestEkleGivesUpOnAHangingNodeAfterSaveTimeout(testState *testing.T) {
 	catalogNodeIDs, found := placement.recordCatalog.lookup(recordID)
 	if !found || len(catalogNodeIDs) != 2 || slices.Contains(catalogNodeIDs, hangingNode.nodeID) {
 		testState.Fatalf("the catalog has found=%v, nodes %v; want 2 nodes without node %d", found, catalogNodeIDs, hangingNode.nodeID)
+	}
+}
+
+// storeOnTestNode puts a record straight into the store of one test node,
+// without the coordinator, so that a Getir test decides which node holds
+// which text.
+// Author: TASK-3
+// Time: O(1).
+// Space: O(t) for a text of t bytes.
+// Syscalls: none
+func storeOnTestNode(testState *testing.T, node *testNode, id uint64, text string) {
+	testState.Helper()
+	if saveError := node.store.Kaydet(id, text, testVector()); saveError != nil {
+		testState.Fatal(saveError)
+	}
+}
+
+// commitTestRecord writes the id to the catalog with the given nodes, in
+// the given order, as Ekle does after R confirmations. A Getir test uses it
+// to choose which copy comes first.
+// Author: TASK-3
+// Time: O(1).
+// Space: O(1).
+// Syscalls: pwrite64 and fsync through catalog.commit
+func commitTestRecord(testState *testing.T, placement *ShardYerlesim, id uint64, nodes ...*testNode) {
+	testState.Helper()
+	if reserveError := placement.recordCatalog.reserve(id); reserveError != nil {
+		testState.Fatal(reserveError)
+	}
+	nodeIDs := make([]uint32, 0, len(nodes))
+	for _, node := range nodes {
+		nodeIDs = append(nodeIDs, node.nodeID)
+	}
+	if commitError := placement.recordCatalog.commit(id, nodeIDs); commitError != nil {
+		testState.Fatal(commitError)
+	}
+}
+
+// restartTestCluster opens a second Kume on dataDirectory, like a
+// coordinator that was restarted: it knows every node from uyeler.txt but
+// counts them all as OLU, because the running test nodes send their
+// heartbeats to the first Kume. It gets one heartbeat for each node in
+// liveNodes, which makes only those CANLI.
+// Author: TASK-3
+// Time: O(n) for n nodes in uyeler.txt.
+// Space: O(n).
+// Syscalls: those of YeniKume
+func restartTestCluster(testState *testing.T, dataDirectory string, liveNodes ...*testNode) *Kume {
+	testState.Helper()
+	restartedCluster := newTestCluster(testState, dataDirectory)
+	for _, node := range liveNodes {
+		_, _ = restartedCluster.KalpAtisi(context.Background(), &kumepb.KalpAtisiIstek{DugumId: node.nodeID})
+	}
+	return restartedCluster
+}
+
+// TestLiveFirst checks the order in which Getir tries the copies: the
+// CANLI ones first, then the others, with the catalog order kept inside
+// each group. All cases have 5 known nodes.
+// Author: TASK-3
+func TestLiveFirst(testState *testing.T) {
+	testCases := []struct {
+		name        string
+		copyNodeIDs []uint32
+		deadNodeIDs []uint32
+		wantedIDs   []uint32
+	}{
+		{"all live keeps the catalog order", []uint32{4, 2}, nil, []uint32{4, 2}},
+		{"an OLU copy goes last", []uint32{2, 4, 1}, []uint32{4}, []uint32{2, 1, 4}},
+		{"an unknown node goes last", []uint32{9, 3}, nil, []uint32{3, 9}},
+		{"all OLU keeps the catalog order", []uint32{3, 1}, []uint32{1, 3}, []uint32{3, 1}},
+	}
+	for _, testCase := range testCases {
+		testState.Run(testCase.name, func(subtestState *testing.T) {
+			orderedIDs := liveFirst(testCase.copyNodeIDs, makeLiveNodeList(5, testCase.deadNodeIDs...))
+			if !slices.Equal(orderedIDs, testCase.wantedIDs) {
+				subtestState.Errorf("got nodes %v, want %v", orderedIDs, testCase.wantedIDs)
+			}
+		})
+	}
+}
+
+// TestGetirReadsTheRecord adds a record with Ekle and reads it back.
+// Author: TASK-3
+func TestGetirReadsTheRecord(testState *testing.T) {
+	dataDirectory := testState.TempDir()
+	cluster := newTestCluster(testState, dataDirectory)
+	startTestNodes(testState, cluster, 5)
+	placement := openTestPlacement(testState, cluster, 2, dataDirectory)
+	if addError := placement.Ekle(context.Background(), 42, "hello", testVector()); addError != nil {
+		testState.Fatal(addError)
+	}
+	if text, getError := placement.Getir(context.Background(), 42); getError != nil || text != "hello" {
+		testState.Fatalf("Getir returned %q and %v, want \"hello\"", text, getError)
+	}
+}
+
+// TestGetirRefusesAnIDNotInTheCatalog checks that Getir gives
+// ErrBulunamadi for an id that a node holds as a leftover of a failed ADD,
+// and for an id whose ADD is still running (only reserved).
+// Author: TASK-3
+func TestGetirRefusesAnIDNotInTheCatalog(testState *testing.T) {
+	const leftoverID, reservedID = 7, 8
+	dataDirectory := testState.TempDir()
+	cluster := newTestCluster(testState, dataDirectory)
+	node := startTestNode(testState, cluster)
+	placement := openTestPlacement(testState, cluster, 1, dataDirectory)
+	storeOnTestNode(testState, node, leftoverID, "leftover")
+	if reserveError := placement.recordCatalog.reserve(reservedID); reserveError != nil {
+		testState.Fatal(reserveError)
+	}
+	for _, id := range []uint64{leftoverID, reservedID} {
+		if text, getError := placement.Getir(context.Background(), id); !errors.Is(getError, ErrBulunamadi) {
+			testState.Errorf("id %d: Getir returned %q and %v, want ErrBulunamadi", id, text, getError)
+		}
+	}
+}
+
+// TestGetirSkipsAStoppedCopy stops the first copy, which stays CANLI until
+// its heartbeats are missed, and checks that the second copy answers.
+// Author: TASK-3
+func TestGetirSkipsAStoppedCopy(testState *testing.T) {
+	dataDirectory := testState.TempDir()
+	cluster := newTestCluster(testState, dataDirectory)
+	nodes := startTestNodes(testState, cluster, 2)
+	placement := openTestPlacement(testState, cluster, 2, dataDirectory)
+	for _, node := range nodes {
+		storeOnTestNode(testState, node, 7, "hello")
+	}
+	commitTestRecord(testState, placement, 7, nodes[0], nodes[1])
+	nodes[0].stop()
+	if member, _ := cluster.Uye(nodes[0].nodeID); !member.Canli {
+		testState.Fatal("the stopped node is already OLU; the test needs it CANLI")
+	}
+	if text, getError := placement.Getir(context.Background(), 7); getError != nil || text != "hello" {
+		testState.Fatalf("Getir returned %q and %v, want \"hello\"", text, getError)
+	}
+}
+
+// TestGetirSkipsACopyThatLostTheRecord gives the first copy an empty store,
+// like a memory node after a restart, and checks that its "not found" makes
+// Getir ask the second copy.
+// Author: TASK-3
+func TestGetirSkipsACopyThatLostTheRecord(testState *testing.T) {
+	dataDirectory := testState.TempDir()
+	cluster := newTestCluster(testState, dataDirectory)
+	nodes := startTestNodes(testState, cluster, 2)
+	placement := openTestPlacement(testState, cluster, 2, dataDirectory)
+	storeOnTestNode(testState, nodes[1], 7, "hello")
+	commitTestRecord(testState, placement, 7, nodes[0], nodes[1])
+	if text, getError := placement.Getir(context.Background(), 7); getError != nil || text != "hello" {
+		testState.Fatalf("Getir returned %q and %v, want \"hello\"", text, getError)
+	}
+}
+
+// TestGetirGivesUpOnAHangingCopyAfterGetTimeout makes the first copy a node
+// that never answers and checks that Getir waits getTimeout for it, not
+// longer, and then reads the second copy.
+// Author: TASK-3
+func TestGetirGivesUpOnAHangingCopyAfterGetTimeout(testState *testing.T) {
+	dataDirectory := testState.TempDir()
+	cluster := newTestCluster(testState, dataDirectory)
+	hangingNode := startHangingTestNode(testState, cluster)
+	workingNode := startTestNode(testState, cluster)
+	placement := openTestPlacement(testState, cluster, 2, dataDirectory)
+	storeOnTestNode(testState, workingNode, 7, "hello")
+	commitTestRecord(testState, placement, 7, hangingNode, workingNode)
+	startTime := time.Now()
+	if text, getError := placement.Getir(context.Background(), 7); getError != nil || text != "hello" {
+		testState.Fatalf("Getir returned %q and %v, want \"hello\"", text, getError)
+	}
+	if getDuration := time.Since(startTime); getDuration < getTimeout || getDuration > getTimeout+time.Second {
+		testState.Errorf("the GET took %v, want about %v", getDuration, getTimeout)
+	}
+}
+
+// TestGetirTriesLiveCopiesFirst lists an OLU node before a CANLI node in the
+// catalog and gives each its own text, so the answer shows which copy was
+// read: it must be the CANLI one.
+// Author: TASK-3
+func TestGetirTriesLiveCopiesFirst(testState *testing.T) {
+	dataDirectory := testState.TempDir()
+	nodes := startTestNodes(testState, newTestCluster(testState, dataDirectory), 2)
+	oluNode, liveNode := nodes[0], nodes[1]
+	placement := openTestPlacement(testState, restartTestCluster(testState, dataDirectory, liveNode), 2, dataDirectory)
+	storeOnTestNode(testState, oluNode, 7, "from the OLU node")
+	storeOnTestNode(testState, liveNode, 7, "from the CANLI node")
+	commitTestRecord(testState, placement, 7, oluNode, liveNode)
+	if text, getError := placement.Getir(context.Background(), 7); getError != nil || text != "from the CANLI node" {
+		testState.Fatalf("Getir returned %q and %v, want the text of the CANLI node", text, getError)
+	}
+}
+
+// TestGetirReadsAnOLUCopy restarts the coordinator's cluster, so every node
+// is OLU although it runs, as in the first seconds after a restart (T4),
+// and checks that Getir still reads the record.
+// Author: TASK-3
+func TestGetirReadsAnOLUCopy(testState *testing.T) {
+	dataDirectory := testState.TempDir()
+	nodes := startTestNodes(testState, newTestCluster(testState, dataDirectory), 2)
+	restartedCluster := restartTestCluster(testState, dataDirectory)
+	if liveCount := len(restartedCluster.CanliUyeler()); liveCount != 0 {
+		testState.Fatalf("%d nodes are live right after the restart, want 0", liveCount)
+	}
+	placement := openTestPlacement(testState, restartedCluster, 2, dataDirectory)
+	for _, node := range nodes {
+		storeOnTestNode(testState, node, 7, "hello")
+	}
+	commitTestRecord(testState, placement, 7, nodes[0], nodes[1])
+	if text, getError := placement.Getir(context.Background(), 7); getError != nil || text != "hello" {
+		testState.Fatalf("Getir returned %q and %v, want \"hello\"", text, getError)
+	}
+}
+
+// TestGetirFailsWhenNoCopyAnswers stops both copies and checks that Getir
+// gives ErrErisilemez.
+// Author: TASK-3
+func TestGetirFailsWhenNoCopyAnswers(testState *testing.T) {
+	dataDirectory := testState.TempDir()
+	cluster := newTestCluster(testState, dataDirectory)
+	nodes := startTestNodes(testState, cluster, 2)
+	placement := openTestPlacement(testState, cluster, 2, dataDirectory)
+	for _, node := range nodes {
+		storeOnTestNode(testState, node, 7, "hello")
+	}
+	commitTestRecord(testState, placement, 7, nodes[0], nodes[1])
+	for _, node := range nodes {
+		node.stop()
+	}
+	if text, getError := placement.Getir(context.Background(), 7); !errors.Is(getError, ErrErisilemez) {
+		testState.Fatalf("Getir returned %q and %v, want ErrErisilemez", text, getError)
+	}
+}
+
+// TestGetirFailsWhenEveryCopyLostTheRecord gives both copies an empty
+// store: they answer "not found", but the catalog has the id, so Getir must
+// give ErrErisilemez, not ErrBulunamadi.
+// Author: TASK-3
+func TestGetirFailsWhenEveryCopyLostTheRecord(testState *testing.T) {
+	dataDirectory := testState.TempDir()
+	cluster := newTestCluster(testState, dataDirectory)
+	nodes := startTestNodes(testState, cluster, 2)
+	placement := openTestPlacement(testState, cluster, 2, dataDirectory)
+	commitTestRecord(testState, placement, 7, nodes[0], nodes[1])
+	if text, getError := placement.Getir(context.Background(), 7); !errors.Is(getError, ErrErisilemez) {
+		testState.Fatalf("Getir returned %q and %v, want ErrErisilemez", text, getError)
 	}
 }

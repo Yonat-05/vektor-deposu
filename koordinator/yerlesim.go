@@ -14,10 +14,11 @@
 //   - errors: New for the error values, Join when an abort fails
 //   - fmt: Errorf for the errors of YeniShardYerlesim and Ekle
 //   - hash/fnv: New64a, the hash that maps an id to a shard
-//   - slices: Clone and Contains for the lists of nodes
+//   - slices: Clone, Contains and ContainsFunc for the lists of nodes
 //   - sync: WaitGroup to wait for the parallel Kaydet calls
 //   - time: Second for the time limits
-//   - vektordeposu/kumepb: KaydetIstek, the request that stores a record
+//   - vektordeposu/kumepb: KaydetIstek, the request that stores a record,
+//     and GetirIstek, the request that reads one
 //   - vektordeposu/vektor: Sonuc, one search result
 // Exports:
 //   - Yerlesim
@@ -100,11 +101,14 @@ const (
 	maxReplicaCount = catalogMaxNodeCount
 )
 
-// Time limits of the requests to the nodes, from the assignment (6.2).
+// Time limits of the requests to the nodes, from the assignment (6.2, 6.4).
 const (
 	// saveTimeout is how long one node may take to confirm a Kaydet. A node
 	// that hangs costs this much, not the whole ADD.
 	saveTimeout = 3 * time.Second
+	// getTimeout is how long one node may take to send back a record in
+	// Getir. A node that hangs costs this much, then the next copy is tried.
+	getTimeout = time.Second
 )
 
 // ShardYerlesim splits the records into shards and stores every shard on R
@@ -366,13 +370,82 @@ func (placement *ShardYerlesim) saveOnNode(ctx context.Context, saveRequest *kum
 }
 
 // Getir returns the text of a record from one of the nodes that hold it.
-// Not written yet: it returns ErrYapilmadi.
+// First it looks the id up in the catalog: an id that is not there gives
+// ErrBulunamadi and no node is asked, even if a node holds a leftover copy
+// of a failed ADD. Then it asks the nodes the catalog lists, never the
+// shard map, one at a time in the order of liveFirst: the copies marked
+// CANLI first, then the ones marked OLU, because after a coordinator
+// restart every node is OLU for a few seconds although it is alive. The
+// first copy that sends back the record gives the answer. When no copy
+// does, the result is ErrErisilemez, also when every copy answered "not
+// found", because the catalog says the record exists.
 // Author: TASK-3
-// Time: O(1).
-// Space: O(1).
-// Syscalls: none
+// Time: O(n) for n known nodes, plus up to getTimeout for each copy tried.
+// Space: O(n) for the snapshot of the nodes.
+// Syscalls: none of its own; see readFromNode
 func (placement *ShardYerlesim) Getir(ctx context.Context, id uint64) (string, error) {
-	return "", ErrYapilmadi
+	copyNodeIDs, isInCatalog := placement.recordCatalog.lookup(id)
+	if !isInCatalog {
+		return "", ErrBulunamadi
+	}
+	for _, nodeID := range liveFirst(copyNodeIDs, placement.kume.Uyeler()) {
+		if text, wasRead := placement.readFromNode(ctx, id, nodeID); wasRead {
+			return text, nil
+		}
+	}
+	return "", ErrErisilemez
+}
+
+// liveFirst returns the copies in the order Getir tries them: the nodes
+// marked CANLI first, then all the others, and inside each group the order
+// of the catalog stays. A node id that allNodes does not hold counts as not
+// live, so it comes last. allNodes must be one snapshot of Kume.Uyeler.
+// copyNodeIDs is the list of nodes that hold the record, as the catalog
+// gives it. With the copies [2, 4, 1] and node 4 marked OLU, the order is
+// [2, 1, 4].
+// Author: TASK-3
+// Time: O(c * n) for c copies and n known nodes.
+// Space: O(c) for the returned list.
+// Syscalls: none
+func liveFirst(copyNodeIDs []uint32, allNodes []Uye) []uint32 {
+	liveCopies := make([]uint32, 0, len(copyNodeIDs))
+	otherCopies := make([]uint32, 0, len(copyNodeIDs))
+	for _, nodeID := range copyNodeIDs {
+		isLive := slices.ContainsFunc(allNodes, func(node Uye) bool {
+			return node.ID == nodeID && node.Canli
+		})
+		if isLive {
+			liveCopies = append(liveCopies, nodeID)
+		} else {
+			otherCopies = append(otherCopies, nodeID)
+		}
+	}
+	return append(liveCopies, otherCopies...)
+}
+
+// readFromNode asks one node for the record and waits at most getTimeout
+// for its answer. It returns the text and true only when the node sent the
+// record back. A node the cluster does not know, a failed call, a timeout
+// and a "not found" answer all return false, and Getir tries the next copy.
+// "Not found" counts as a failure because a restarted memory node is alive
+// but empty, while the next copy still has the record.
+// Author: TASK-3
+// Time: O(1), plus up to getTimeout of waiting.
+// Space: O(1) besides the returned text.
+// Syscalls: none in this goroutine; gRPC's own goroutines write the request
+// to the node's socket and read the reply
+func (placement *ShardYerlesim) readFromNode(ctx context.Context, id uint64, nodeID uint32) (string, bool) {
+	nodeClient, clientError := placement.kume.Istemci(nodeID)
+	if clientError != nil {
+		return "", false
+	}
+	getContext, cancelGet := context.WithTimeout(ctx, getTimeout)
+	defer cancelGet()
+	getReply, getError := nodeClient.Getir(getContext, &kumepb.GetirIstek{Id: id})
+	if getError != nil || !getReply.Bulundu {
+		return "", false
+	}
+	return getReply.Metin, true
 }
 
 // Sor returns the k records closest to the question vector v.
