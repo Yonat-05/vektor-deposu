@@ -14,12 +14,16 @@
 //   - errors: New for the error values, Join when an abort fails
 //   - fmt: Errorf for the errors of YeniShardYerlesim and Ekle
 //   - hash/fnv: New64a, the hash that maps an id to a shard
-//   - slices: Clone, Contains and ContainsFunc for the lists of nodes
-//   - sync: WaitGroup to wait for the parallel Kaydet calls
+//   - maps: Values to take the merged results of Sor out of their map
+//   - slices: Clone, Contains and ContainsFunc for the lists of nodes,
+//     Collect to turn the merged results into a list
+//   - sync: WaitGroup to wait for the parallel Kaydet and Ara calls
 //   - time: Second for the time limits
 //   - vektordeposu/kumepb: KaydetIstek, the request that stores a record,
-//     and GetirIstek, the request that reads one
-//   - vektordeposu/vektor: Sonuc, one search result
+//     GetirIstek, the request that reads one, AraIstek, the request that
+//     searches a node, and Sonuc, one result of a node
+//   - vektordeposu/vektor: Sonuc, one search result, and EnIyiK, which
+//     keeps the best k of them
 // Exports:
 //   - Yerlesim
 //   - ErrVar
@@ -42,6 +46,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"maps"
 	"slices"
 	"sync"
 	"time"
@@ -101,7 +106,8 @@ const (
 	maxReplicaCount = catalogMaxNodeCount
 )
 
-// Time limits of the requests to the nodes, from the assignment (6.2, 6.4).
+// Time limits of the requests to the nodes, from the assignment (6.2, 6.4,
+// 6.5).
 const (
 	// saveTimeout is how long one node may take to confirm a Kaydet. A node
 	// that hangs costs this much, not the whole ADD.
@@ -109,7 +115,15 @@ const (
 	// getTimeout is how long one node may take to send back a record in
 	// Getir. A node that hangs costs this much, then the next copy is tried.
 	getTimeout = time.Second
+	// askTimeout is how long one node may take to send back its results in
+	// Sor. All nodes are asked at the same time, so a node that hangs costs
+	// this much for the whole ASK, not for each node.
+	askTimeout = 2 * time.Second
 )
+
+// maxNodeResultCount is the largest number of results a node gives for one
+// Ara; the node refuses a larger K.
+const maxNodeResultCount = 100
 
 // ShardYerlesim splits the records into shards and stores every shard on R
 // different nodes. The shard map (which shard is on which nodes) is not
@@ -448,14 +462,125 @@ func (placement *ShardYerlesim) readFromNode(ctx context.Context, id uint64, nod
 	return getReply.Metin, true
 }
 
-// Sor returns the k records closest to the question vector v.
-// Not written yet: it returns ErrYapilmadi.
+// Sor returns the resultCount records closest to the question vector, the
+// number of nodes that answered and the number of nodes asked; the client
+// sees the two numbers as "RESULTS n 4/5". It asks only the nodes marked
+// CANLI, all at the same time, and each node for nodeResultCount results,
+// more than resultCount, so that the ids dropped by mergeResults leave room
+// for others. mergeResults keeps each id once and only the ids in the
+// catalog, and vektor.EnIyiK keeps the best resultCount of them. A node that
+// fails or does not answer in askTimeout only lowers the first number. When
+// no node answers, the list is empty and the error is nil, so the client
+// sees "RESULTS 0 0/5". With 5 live nodes and resultCount 10, each node
+// sends its best 20, and the best 10 of all of them are returned.
+// Author: TASK-3
+// Time: O(n * m) for n known nodes and m = nodeResultCount(resultCount),
+// plus up to askTimeout of waiting.
+// Space: O(n * m) for the results of every node.
+// Syscalls: none of its own; see askNode
+func (placement *ShardYerlesim) Sor(ctx context.Context, questionVector []byte, resultCount int) ([]vektor.Sonuc, int, int, error) {
+	liveNodes := liveNodesOf(placement.kume.Uyeler())
+	askRequest := &kumepb.AraIstek{Vektor: questionVector, K: nodeResultCount(resultCount)}
+	nodeResults, answeredCount := placement.askNodes(ctx, askRequest, liveNodes)
+	mergedResults := placement.mergeResults(nodeResults)
+	return vektor.EnIyiK(mergedResults, resultCount), answeredCount, len(liveNodes), nil
+}
+
+// nodeResultCount returns how many results Sor asks from each node: twice
+// resultCount, but at most maxNodeResultCount, because a node refuses more.
+// Why twice: a node may hold leftover records of failed ADDs, which
+// mergeResults drops; asking for more keeps resultCount real records even
+// when some of the node's best ones are leftovers. resultCount must be at
+// least 1, as the client protocol checks.
 // Author: TASK-3
 // Time: O(1).
 // Space: O(1).
 // Syscalls: none
-func (placement *ShardYerlesim) Sor(ctx context.Context, questionVector []byte, resultCount int) ([]vektor.Sonuc, int, int, error) {
-	return nil, 0, 0, ErrYapilmadi
+func nodeResultCount(resultCount int) uint32 {
+	return uint32(min(2*resultCount, maxNodeResultCount))
+}
+
+// askNodes sends the search to every node of the list at the same time, one
+// goroutine per node, waits until each node has answered, failed or timed
+// out, and returns the results of every node, in list order, and how many
+// nodes answered. A node that failed has no results in the list. Each
+// goroutine writes only its own entry of nodeResults and askErrors, so no
+// lock is needed. The goroutines only read askRequest, which gRPC allows.
+// Author: TASK-3
+// Time: O(n) for n nodes, plus up to askTimeout of waiting.
+// Space: O(n * m) for m results from each node.
+// Syscalls: none of its own; see askNode
+func (placement *ShardYerlesim) askNodes(ctx context.Context, askRequest *kumepb.AraIstek, nodes []Uye) ([][]*kumepb.Sonuc, int) {
+	nodeResults := make([][]*kumepb.Sonuc, len(nodes))
+	askErrors := make([]error, len(nodes))
+	var askCalls sync.WaitGroup
+	for position, node := range nodes {
+		askCalls.Go(func() {
+			nodeResults[position], askErrors[position] = placement.askNode(ctx, askRequest, node)
+		})
+	}
+	askCalls.Wait()
+	answeredCount := 0
+	for _, askError := range askErrors {
+		if askError == nil {
+			answeredCount++
+		}
+	}
+	return nodeResults, answeredCount
+}
+
+// askNode sends one Ara to the node and waits at most askTimeout for its
+// results. The node searches only its own records and returns its best K,
+// leftover records of failed ADDs included. A node the cluster does not
+// know, a failed call and a timeout all return an error and no results.
+// Author: TASK-3
+// Time: O(1), plus up to askTimeout of waiting.
+// Space: O(1) besides the returned results.
+// Syscalls: none in this goroutine; gRPC's own goroutines write the request
+// to the node's socket and read the reply
+func (placement *ShardYerlesim) askNode(ctx context.Context, askRequest *kumepb.AraIstek, node Uye) ([]*kumepb.Sonuc, error) {
+	nodeClient, clientError := placement.kume.Istemci(node.ID)
+	if clientError != nil {
+		return nil, clientError
+	}
+	askContext, cancelAsk := context.WithTimeout(ctx, askTimeout)
+	defer cancelAsk()
+	askReply, askError := nodeClient.Ara(askContext, askRequest)
+	if askError != nil {
+		return nil, askError
+	}
+	return askReply.Sonuclar, nil
+}
+
+// mergeResults puts the results of all nodes into one list. It drops every
+// id that is not in the catalog, because the client never got OK for it: a
+// leftover of a failed ADD, or an ADD that is still running. It keeps each
+// id once, because with R copies up to R nodes return the same record. The
+// copies of a record hold the same vector, so the nodes give them the same
+// score, and the first one seen stays. The score comparison (the higher
+// score stays) only matters when one id was stored with two different
+// texts, which the assignment rules out (2.2: an id is added once and never
+// changes); without it the answer would be the same. It costs one float
+// comparison, so it is not a reason for a slow ASK. The list is not sorted;
+// vektor.EnIyiK sorts it.
+// Author: TASK-3
+// Time: O(t) for t results in all.
+// Space: O(t) for the map and the returned list.
+// Syscalls: none
+func (placement *ShardYerlesim) mergeResults(nodeResults [][]*kumepb.Sonuc) []vektor.Sonuc {
+	bestByID := make(map[uint64]vektor.Sonuc)
+	for _, results := range nodeResults {
+		for _, result := range results {
+			if _, isInCatalog := placement.recordCatalog.lookup(result.Id); !isInCatalog {
+				continue
+			}
+			if keptResult, isKept := bestByID[result.Id]; isKept && keptResult.Skor >= result.Skor {
+				continue
+			}
+			bestByID[result.Id] = vektor.Sonuc{ID: result.Id, Skor: result.Skor, Metin: result.Metin}
+		}
+	}
+	return slices.Collect(maps.Values(bestByID))
 }
 
 // Toplam returns the number of records in the catalog.

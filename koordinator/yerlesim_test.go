@@ -4,10 +4,11 @@
 //   functions, the balance over 10,000 ids, the constructor, restarting
 //   the coordinator, the order in which Ekle tries the nodes, Ekle itself
 //   with working, stopped and hanging nodes, the order in which Getir
-//   tries the copies, and Getir itself with stopped, empty, hanging and
-//   OLU copies. It also holds the helper that starts storage nodes inside
-//   the test process; they speak real gRPC on a local port and keep their
-//   records in memory.
+//   tries the copies, Getir itself with stopped, empty, hanging and OLU
+//   copies, how many results Sor asks from each node, and Sor itself with
+//   copied records, leftovers, stopped, hanging and OLU nodes. It also
+//   holds the helper that starts storage nodes inside the test process;
+//   they speak real gRPC on a local port and keep their records in memory.
 // Imports:
 //   - context: Background for the calls to the cluster and the nodes,
 //     Context for the hanging node
@@ -17,12 +18,13 @@
 //   - sync: OnceFunc so that a node can be stopped twice safely, WaitGroup
 //     for simultaneous ADDs
 //   - testing: T for the tests
-//   - time: NewTicker for the heartbeats, Now and Since to time an ADD and
-//     a GET
+//   - time: NewTicker for the heartbeats, Now and Since to time an ADD, a
+//     GET and an ASK
 //   - google.golang.org/grpc: NewServer for the nodes
 //   - vektordeposu/dugum: Sunucu and BellekDepo, the node under the gRPC server
 //   - vektordeposu/kumepb: the gRPC messages and RegisterDugumServer
-//   - vektordeposu/vektor: Bayt, the size of a vector
+//   - vektordeposu/vektor: Bayt, the size of a vector in bytes, Boyut, its
+//     number of floats, and Kodla to turn floats into a vector
 // Exports:
 //   - none
 
@@ -96,9 +98,9 @@ func startTestNode(testState *testing.T, cluster *Kume) *testNode {
 	return serveTestNode(testState, cluster, &dugum.Sunucu{Depo: store}, store)
 }
 
-// hangingNodeServer is a node that accepts a Kaydet or a Getir and never
-// answers it, like a frozen process. The call ends only when the caller
-// gives up.
+// hangingNodeServer is a node that accepts a Kaydet, a Getir or an Ara and
+// never answers it, like a frozen process. The call ends only when the
+// caller gives up.
 // Author: TASK-3
 type hangingNodeServer struct {
 	// UnimplementedDugumServer answers every other call with an error.
@@ -125,8 +127,18 @@ func (server *hangingNodeServer) Getir(ctx context.Context, _ *kumepb.GetirIstek
 	return nil, ctx.Err()
 }
 
-// startHangingTestNode starts a node that never answers a Kaydet or a
-// Getir. It is still CANLI, because it sends heartbeats.
+// Ara waits until the caller's time limit ends and returns its error.
+// Author: TASK-3
+// Time: O(1), plus the caller's time limit.
+// Space: O(1).
+// Syscalls: none
+func (server *hangingNodeServer) Ara(ctx context.Context, _ *kumepb.AraIstek) (*kumepb.AraCevap, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+// startHangingTestNode starts a node that never answers a Kaydet, a Getir
+// or an Ara. It is still CANLI, because it sends heartbeats.
 // Author: TASK-3
 // Time: O(1).
 // Space: O(1).
@@ -990,4 +1002,274 @@ func TestGetirFailsWhenEveryCopyLostTheRecord(testState *testing.T) {
 	if text, getError := placement.Getir(context.Background(), 7); !errors.Is(getError, ErrErisilemez) {
 		testState.Fatalf("Getir returned %q and %v, want ErrErisilemez", text, getError)
 	}
+}
+
+// scoredVector returns a vector whose score against askVector is score: the
+// first number is score and the others are 0. A Sor test uses it to decide
+// the order of the results.
+// Author: TASK-3
+// Time: O(1); always 1536 bytes.
+// Space: O(1).
+// Syscalls: none
+func scoredVector(score float32) []byte {
+	vector := make([]float32, vektor.Boyut)
+	vector[0] = score
+	return vektor.Kodla(vector)
+}
+
+// askVector returns the question vector of the Sor tests: the first number
+// is 1 and the others are 0, so a record's score is the first number of its
+// vector.
+// Author: TASK-3
+// Time: O(1); always 1536 bytes.
+// Space: O(1).
+// Syscalls: none
+func askVector() []byte {
+	return scoredVector(1)
+}
+
+// storeScoredOnTestNode puts a record with the text "hello" and the given
+// score straight into the store of one test node, without the coordinator
+// and without the catalog, like a leftover of a failed ADD.
+// Author: TASK-3
+// Time: O(1).
+// Space: O(1).
+// Syscalls: none
+func storeScoredOnTestNode(testState *testing.T, node *testNode, id uint64, score float32) {
+	testState.Helper()
+	if saveError := node.store.Kaydet(id, "hello", scoredVector(score)); saveError != nil {
+		testState.Fatal(saveError)
+	}
+}
+
+// addScoredTestRecord puts a record with the given score on every node of
+// the list and writes it to the catalog with those nodes, as a finished ADD
+// leaves it.
+// Author: TASK-3
+// Time: O(c) for c nodes.
+// Space: O(c).
+// Syscalls: pwrite64 and fsync through catalog.commit
+func addScoredTestRecord(testState *testing.T, placement *ShardYerlesim, id uint64, score float32, nodes ...*testNode) {
+	testState.Helper()
+	for _, node := range nodes {
+		storeScoredOnTestNode(testState, node, id, score)
+	}
+	commitTestRecord(testState, placement, id, nodes...)
+}
+
+// checkSorAnswer runs Sor and checks its answer: the ids of the results in
+// order, each with the text "hello", the number of nodes that answered, the
+// number of nodes asked, and no error.
+// Author: TASK-3
+// Time: O(r) for r results, plus the time of Sor.
+// Space: O(r).
+// Syscalls: none of its own; those of Sor
+func checkSorAnswer(testState *testing.T, placement *ShardYerlesim, resultCount int, wantedIDs []uint64, wantedAnswered, wantedAsked int) {
+	testState.Helper()
+	results, answeredCount, askedCount, askError := placement.Sor(context.Background(), askVector(), resultCount)
+	if askError != nil {
+		testState.Fatalf("Sor returned the error %v, want nil", askError)
+	}
+	resultIDs := make([]uint64, 0, len(results))
+	for _, result := range results {
+		resultIDs = append(resultIDs, result.ID)
+		if result.Metin != "hello" {
+			testState.Errorf("id %d has the text %q, want \"hello\"", result.ID, result.Metin)
+		}
+	}
+	if !slices.Equal(resultIDs, wantedIDs) {
+		testState.Errorf("got ids %v, want %v", resultIDs, wantedIDs)
+	}
+	if answeredCount != wantedAnswered || askedCount != wantedAsked {
+		testState.Errorf("got %d/%d nodes, want %d/%d", answeredCount, askedCount, wantedAnswered, wantedAsked)
+	}
+}
+
+// TestNodeResultCount checks that each node is asked for twice the results
+// of the client, but never for more than a node accepts.
+// Author: TASK-3
+func TestNodeResultCount(testState *testing.T) {
+	testCases := []struct {
+		resultCount int
+		wantedCount uint32
+	}{
+		{1, 2},
+		{10, 20},
+		{49, 98},
+		{50, 100},
+		{100, 100},
+	}
+	for _, testCase := range testCases {
+		if nodeCount := nodeResultCount(testCase.resultCount); nodeCount != testCase.wantedCount {
+			testState.Errorf("nodeResultCount(%d) = %d, want %d", testCase.resultCount, nodeCount, testCase.wantedCount)
+		}
+	}
+}
+
+// TestSorReturnsTheBestResultsOfAllNodes spreads six records over three
+// nodes and checks that the best four come back in score order, whichever
+// node holds them.
+// Author: TASK-3
+func TestSorReturnsTheBestResultsOfAllNodes(testState *testing.T) {
+	dataDirectory := testState.TempDir()
+	cluster := newTestCluster(testState, dataDirectory)
+	nodes := startTestNodes(testState, cluster, 3)
+	placement := openTestPlacement(testState, cluster, 1, dataDirectory)
+	addScoredTestRecord(testState, placement, 1, 0.9, nodes[0])
+	addScoredTestRecord(testState, placement, 2, 0.8, nodes[1])
+	addScoredTestRecord(testState, placement, 3, 0.7, nodes[2])
+	addScoredTestRecord(testState, placement, 4, 0.6, nodes[0])
+	addScoredTestRecord(testState, placement, 5, 0.5, nodes[1])
+	addScoredTestRecord(testState, placement, 6, 0.4, nodes[2])
+	checkSorAnswer(testState, placement, 4, []uint64{1, 2, 3, 4}, 3, 3)
+}
+
+// TestSorCountsACopiedRecordOnce puts one record on two nodes, as R = 2
+// does, and checks that it appears once.
+// Author: TASK-3
+func TestSorCountsACopiedRecordOnce(testState *testing.T) {
+	dataDirectory := testState.TempDir()
+	cluster := newTestCluster(testState, dataDirectory)
+	nodes := startTestNodes(testState, cluster, 2)
+	placement := openTestPlacement(testState, cluster, 2, dataDirectory)
+	addScoredTestRecord(testState, placement, 7, 0.9, nodes[0], nodes[1])
+	addScoredTestRecord(testState, placement, 8, 0.5, nodes[0], nodes[1])
+	checkSorAnswer(testState, placement, 10, []uint64{7, 8}, 2, 2)
+}
+
+// TestSorDropsIDsNotInTheCatalog gives a node a leftover of a failed ADD and
+// a record whose ADD is still running (only reserved), both with a better
+// score than the one record in the catalog, and checks that only that one
+// comes back (6.3).
+// Author: TASK-3
+func TestSorDropsIDsNotInTheCatalog(testState *testing.T) {
+	const leftoverID, reservedID, storedID = 7, 8, 9
+	dataDirectory := testState.TempDir()
+	cluster := newTestCluster(testState, dataDirectory)
+	node := startTestNode(testState, cluster)
+	placement := openTestPlacement(testState, cluster, 1, dataDirectory)
+	storeScoredOnTestNode(testState, node, leftoverID, 0.9)
+	storeScoredOnTestNode(testState, node, reservedID, 0.8)
+	if reserveError := placement.recordCatalog.reserve(reservedID); reserveError != nil {
+		testState.Fatal(reserveError)
+	}
+	addScoredTestRecord(testState, placement, storedID, 0.5, node)
+	checkSorAnswer(testState, placement, 10, []uint64{storedID}, 1, 1)
+}
+
+// TestSorLeavesRoomForLeftovers gives a node two leftovers that are its
+// best records. Asked for only k = 2 results, the node would send just the
+// two leftovers and the answer would be empty; asked for 2k it still sends
+// two records of the catalog.
+// Author: TASK-3
+func TestSorLeavesRoomForLeftovers(testState *testing.T) {
+	dataDirectory := testState.TempDir()
+	cluster := newTestCluster(testState, dataDirectory)
+	node := startTestNode(testState, cluster)
+	placement := openTestPlacement(testState, cluster, 1, dataDirectory)
+	storeScoredOnTestNode(testState, node, 101, 0.9)
+	storeScoredOnTestNode(testState, node, 102, 0.8)
+	addScoredTestRecord(testState, placement, 1, 0.5, node)
+	addScoredTestRecord(testState, placement, 2, 0.4, node)
+	addScoredTestRecord(testState, placement, 3, 0.3, node)
+	checkSorAnswer(testState, placement, 2, []uint64{1, 2}, 1, 1)
+}
+
+// TestSorSkipsAStoppedNode stops one of three nodes, which stays CANLI until
+// its heartbeats are missed, and checks that it is asked but counted as not
+// answering, and that the other two still give their results.
+// Author: TASK-3
+func TestSorSkipsAStoppedNode(testState *testing.T) {
+	dataDirectory := testState.TempDir()
+	cluster := newTestCluster(testState, dataDirectory)
+	nodes := startTestNodes(testState, cluster, 3)
+	placement := openTestPlacement(testState, cluster, 1, dataDirectory)
+	addScoredTestRecord(testState, placement, 1, 0.9, nodes[0])
+	addScoredTestRecord(testState, placement, 2, 0.8, nodes[1])
+	addScoredTestRecord(testState, placement, 3, 0.7, nodes[2])
+	nodes[0].stop()
+	if member, _ := cluster.Uye(nodes[0].nodeID); !member.Canli {
+		testState.Fatal("the stopped node is already OLU; the test needs it CANLI")
+	}
+	checkSorAnswer(testState, placement, 10, []uint64{2, 3}, 2, 3)
+}
+
+// TestSorGivesUpOnAHangingNodeAfterAskTimeout adds a node that never answers
+// and checks that the ASK waits askTimeout for it, not longer, and still
+// returns the results of the working node.
+// Author: TASK-3
+func TestSorGivesUpOnAHangingNodeAfterAskTimeout(testState *testing.T) {
+	dataDirectory := testState.TempDir()
+	cluster := newTestCluster(testState, dataDirectory)
+	workingNode := startTestNode(testState, cluster)
+	startHangingTestNode(testState, cluster)
+	placement := openTestPlacement(testState, cluster, 1, dataDirectory)
+	addScoredTestRecord(testState, placement, 1, 0.9, workingNode)
+	startTime := time.Now()
+	checkSorAnswer(testState, placement, 10, []uint64{1}, 1, 2)
+	if askDuration := time.Since(startTime); askDuration < askTimeout || askDuration > askTimeout+time.Second {
+		testState.Errorf("the ASK took %v, want about %v", askDuration, askTimeout)
+	}
+}
+
+// TestSorAsksOnlyLiveNodes restarts the coordinator's cluster with a
+// heartbeat from only one of two nodes, so the other is OLU although it
+// runs, and checks that only the CANLI node is asked.
+// Author: TASK-3
+func TestSorAsksOnlyLiveNodes(testState *testing.T) {
+	dataDirectory := testState.TempDir()
+	nodes := startTestNodes(testState, newTestCluster(testState, dataDirectory), 2)
+	oluNode, liveNode := nodes[0], nodes[1]
+	placement := openTestPlacement(testState, restartTestCluster(testState, dataDirectory, liveNode), 1, dataDirectory)
+	addScoredTestRecord(testState, placement, 1, 0.9, oluNode)
+	addScoredTestRecord(testState, placement, 2, 0.8, liveNode)
+	checkSorAnswer(testState, placement, 10, []uint64{2}, 1, 1)
+}
+
+// TestSorAsksNobodyWithNoLiveNode restarts the coordinator's cluster, so
+// every node is OLU, as in the first seconds after a restart, and checks
+// that the answer is empty, "0/0", without an error.
+// Author: TASK-3
+func TestSorAsksNobodyWithNoLiveNode(testState *testing.T) {
+	dataDirectory := testState.TempDir()
+	nodes := startTestNodes(testState, newTestCluster(testState, dataDirectory), 2)
+	placement := openTestPlacement(testState, restartTestCluster(testState, dataDirectory), 1, dataDirectory)
+	addScoredTestRecord(testState, placement, 1, 0.9, nodes[0])
+	checkSorAnswer(testState, placement, 10, []uint64{}, 0, 0)
+}
+
+// TestSorAnswersEmptyWhenNoNodeAnswers stops both nodes while they are still
+// CANLI and checks that the answer is empty, "0/2", without an error.
+// Author: TASK-3
+func TestSorAnswersEmptyWhenNoNodeAnswers(testState *testing.T) {
+	dataDirectory := testState.TempDir()
+	cluster := newTestCluster(testState, dataDirectory)
+	nodes := startTestNodes(testState, cluster, 2)
+	placement := openTestPlacement(testState, cluster, 1, dataDirectory)
+	addScoredTestRecord(testState, placement, 1, 0.9, nodes[0])
+	for _, node := range nodes {
+		node.stop()
+	}
+	checkSorAnswer(testState, placement, 10, []uint64{}, 0, 2)
+}
+
+// TestSorGivesTheSameAnswerAfterANodeStops is a small T2: it adds 30 records
+// with Ekle to 5 nodes with R = 2, asks for the best 10, stops one node and
+// asks again. Every record of the stopped node has a second copy, so the
+// ids must be the same, with one node fewer answering.
+// Author: TASK-3
+func TestSorGivesTheSameAnswerAfterANodeStops(testState *testing.T) {
+	dataDirectory := testState.TempDir()
+	cluster := newTestCluster(testState, dataDirectory)
+	nodes := startTestNodes(testState, cluster, 5)
+	placement := openTestPlacement(testState, cluster, 2, dataDirectory)
+	for id := range uint64(30) {
+		if addError := placement.Ekle(context.Background(), id, "hello", scoredVector(float32(id)/100)); addError != nil {
+			testState.Fatal(addError)
+		}
+	}
+	bestIDs := []uint64{29, 28, 27, 26, 25, 24, 23, 22, 21, 20}
+	checkSorAnswer(testState, placement, 10, bestIDs, 5, 5)
+	nodes[0].stop()
+	checkSorAnswer(testState, placement, 10, bestIDs, 4, 5)
 }
