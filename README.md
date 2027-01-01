@@ -513,7 +513,7 @@ checksums are covered by the unit tests and the fuzz target in
 ## 12. Durable storage on a node (Task A)
 
 `DiskDepo` (`dugum/disk.go`) keeps the records of a node in two files that only
-grow at the end. This section covers writing and recovery.
+grow at the end. This section covers writing, recovery and search.
 
 ### File formats (little-endian)
 
@@ -603,6 +603,31 @@ fsync(7<<data>>) = 0
 recovery: kept 1 records, cut 29 bytes from metin.dat and 1444 bytes from vektor.dat
 ```
 
+### Search with `mmap` (`Ara`)
+
+`Ara` scans `vektor.dat` through a read-only shared memory mapping
+(`PROT_READ`, `MAP_SHARED`) instead of `read(2)` calls:
+
+- **Lazy remapping (`remapVectors`):** Under `stateLock.RLock()`, `Ara` checks
+  whether `len(vectorMapping)` covers all `publishedCount * 1544` bytes. If new
+  records were appended since the last search, it releases the read lock, takes
+  `stateLock.Lock()`, re-checks the size so two concurrent searches do not remap
+  twice, calls `munmap` on the old region, maps the new size with `mmap`, and
+  re-acquires `RLock`.
+- **Zero-copy vector scan (`bytesAsFloat32Slice`):** Each record in `vektor.dat`
+  is 1,544 bytes (8-byte `id` + 1,536-byte vector), so every vector starts on an
+  8-byte boundary. `Ara` reinterprets the mapped bytes directly as `[]float32`
+  with `unsafe.Slice` without copying or parsing, computes dot products against
+  the query, and keeps the top `k` via `vektor.EnIyiK`.
+- **Texts fetched only for the winners:** `metin.dat` is never scanned during a
+  search. Only the top `k` winning ids are looked up in `textOffsetByID` and
+  read with `pread64` (`readTextUnlocked`).
+- **Concurrency:** Multiple `Ara` and `Getir` calls run in parallel under
+  `stateLock.RLock()`. `Kaydet` holds `writeMutex` while doing disk I/O and only
+  takes `stateLock.Lock()` briefly in `publishRecord`. Because `unmapLocked`
+  also requires `stateLock.Lock()`, a mapping is never unmapped while a search
+  is reading it.
+
 ### Limits
 
 - Damage in the middle of a file also removes every record after it, because
@@ -613,6 +638,11 @@ recovery: kept 1 records, cut 29 bytes from metin.dat and 1444 bytes from vektor
   matching `crc32`. Recovery still cuts it unless the vector record has id 0
   too, but `Getir` does not compare the id in the header, so it would return an
   empty text instead of an error.
+- `bytesAsFloat32Slice` assumes a little-endian host (such as `x86_64` or `arm64`).
+- Each search after new records arrive triggers `munmap` and `mmap` to cover the
+  grown `vektor.dat`; if writes and searches constantly alternate, the mapping
+  is replaced frequently.
+
 
 ## 13. Load balance (T1)
 
@@ -1248,6 +1278,30 @@ run.
   the cache already, but still being read; the search waits for it, and the fault
   counts as minor. We checked this with the first 154 MB of the file: 1 major fault
   with read-ahead, and 37,696 without it (`MADV_RANDOM`), one for every page.
+
+### M1 on NVMe SSD (second machine)
+
+For comparison, the same 1,000,000-vector benchmark was also run on an NVMe SSD
+(Intel Core i7-14700HX, Samsung `MZVL21T0HCLR-00BL2` NVMe, ext4, Linux
+7.0.0-44-generic, 3 runs each; T5 warm `Ara(k=10)` finished in 313.56 ms):
+
+| Cache | Method | Average (ms) | Lowest to highest | Minor faults | Major faults |
+|---|---|---|---|---|---|
+| warm, 3 runs | `mmap` | 296.41 | 287.40 to 314.18 | 10,407 | 0 |
+| warm, 3 runs | `read` | 453.89 | 453.13 to 454.53 | 0 | 0 |
+| cold, 3 runs | `mmap` | 691.24 | 686.21 to 694.01 | 22,193 | 0 to 1 |
+| cold, 3 runs | `read` | 863.27 | 855.35 to 876.42 | 386 | 0 |
+
+- **Warm:** `mmap` is again ~1.5 times faster (296 ms vs 454 ms), saving ~157 ms
+  by avoiding the 1.54 GB kernel-to-user copy and byte decoding.
+- **Cold:** On an NVMe SSD, pulling 1.54 GB from disk adds only ~400 ms instead
+  of 26 s, so `mmap`'s ~172 ms copy savings remain visible (691 ms vs 863 ms,
+  ~20% faster).
+- **Page faults:** Just like on the hard disk, sequential kernel read-ahead
+  keeps cold major faults near zero (0 to 1). The ~10k minor faults on warm
+  `mmap` come from Go heap pages allocated for the 1,000,000-entry score slice
+  in `Ara`, not from `vektor.dat`.
+
 
 ## 20. ASK with 1, 3 and 5 nodes (M4)
 
