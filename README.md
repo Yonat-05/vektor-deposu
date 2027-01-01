@@ -565,6 +565,14 @@ had got `OK` could no longer be read, also after a restart.
 The kernel releases the lock when the process ends, also after `kill -9`, so a
 restart needs no cleanup.
 
+We repeated this on two machines, a PC and a Raspberry Pi 5 (arm64, 16 KiB
+pages) joined by a cable, with `KOPYA=2`. Without the lock, a second node
+started again and again on the Pi's folder made the Linux kernel kill the first
+node for using about 3.9 GB of memory. With the lock, every second start was
+refused and all records stayed readable. The lock does not slow the cluster
+down: 43-44 ADD per second without it and 43 with it (2,000 ADDs, two runs
+each).
+
 ### Recovery: making the two files agree
 
 A crash can leave half a record, or a text without its vector. On open, both
