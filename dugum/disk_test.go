@@ -2,8 +2,8 @@
 // Author: TASK-1, TASK-2
 // Purpose: Tests for DiskDepo: the exact byte layout of both files,
 //   save/close/reopen/read, idempotent saves (also concurrent), rejected
-//   inputs, ErrClosed after Kapat, crash recovery of damaged files, a fuzz
-//   target for the recovery scan, mmap search via Ara (ranking, remapping
+//   inputs, ErrClosed after Kapat, the directory lock, crash recovery of
+//   damaged files, a fuzz target for the recovery scan, mmap search via Ara (ranking, remapping
 //   on growth, edge cases, concurrent Kaydet/Ara/Kapat), and Kaydet/Ara
 //   benchmarks (with fsync for Kaydet).
 // Imports:
@@ -458,6 +458,39 @@ func TestRecoveryAtEveryTextCut(t *testing.T) {
 		}
 		closeTestStore(t, store)
 		checkTestFiles(t, directory, textContent[:firstRecordSize], vectorContent)
+	}
+}
+
+// TestSecondOpenKeepsUnfinishedRecord writes a text record without its
+// vector, as a running Kaydet does between its two writes, and opens the
+// directory again: the second open must fail and leave both files alone.
+// After Kapat the directory opens again and recovery cuts that record.
+// Author: TASK-1
+func TestSecondOpenKeepsUnfinishedRecord(t *testing.T) {
+	directory := t.TempDir()
+	store := openTestStore(t, directory)
+	if err := store.Kaydet(1, recordText(1), testVector(1)); err != nil {
+		t.Fatalf("Kaydet: %v", err)
+	}
+	textSize := dataFileSize(t, directory, textFileName)
+	if err := appendAndSync(store.textFile, encodeTextRecord(2, recordText(2))); err != nil {
+		t.Fatalf("appendAndSync: %v", err)
+	}
+	unfinishedSize := dataFileSize(t, directory, textFileName)
+	second, err := AcDiskDepo(directory)
+	if !errors.Is(err, errDirectoryInUse) {
+		if err == nil {
+			closeTestStore(t, second)
+		}
+		t.Errorf("second AcDiskDepo error = %v, want errDirectoryInUse", err)
+	}
+	if got := dataFileSize(t, directory, textFileName); got != unfinishedSize {
+		t.Errorf("%s has %d bytes after the second open, want %d", textFileName, got, unfinishedSize)
+	}
+	closeTestStore(t, store)
+	closeTestStore(t, openTestStore(t, directory))
+	if got := dataFileSize(t, directory, textFileName); got != textSize {
+		t.Errorf("%s has %d bytes after recovery, want %d", textFileName, got, textSize)
 	}
 }
 
