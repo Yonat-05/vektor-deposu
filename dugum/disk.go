@@ -3,7 +3,9 @@
 // Purpose: DiskDepo, the durable Depo of a storage node (assignment section
 //   5). Every record is appended to metin.dat and fsynced, then appended to
 //   vektor.dat and fsynced; only after both fsyncs does Kaydet publish the
-//   record to Getir, Ara and Sayi and return nil. On open, both files are
+//   record to Getir, Ara and Sayi and return nil. An open store holds an
+//   exclusive flock on metin.dat, so a second process cannot open the same
+//   directory. On open, both files are
 //   scanned side by side to rebuild the id -> offset index; at the first
 //   damaged or mismatched record both are truncated, so record i of
 //   metin.dat and record i of vektor.dat always have the same id. Ara scans
@@ -24,7 +26,8 @@
 //   - os: OpenFile, Open and File methods (Write, Sync, ReadAt, Truncate, Stat, Close)
 //   - path/filepath: Join for the data file paths
 //   - sync: Mutex and RWMutex for the two locks
-//   - syscall: Mmap, Munmap, PROT_READ and MAP_SHARED for mapping vektor.dat
+//   - syscall: Flock to lock metin.dat; Mmap, Munmap, PROT_READ and
+//     MAP_SHARED for mapping vektor.dat
 //   - unsafe: Pointer, Slice and SliceData to view mapped bytes as float32
 //   - vektordeposu/vektor: Boyut, Bayt, ErrBoyut, IcCarpim, EnIyiK and Sonuc
 // Exports:
@@ -82,6 +85,7 @@ var ErrClosed = errors.New("disk store is closed")
 // errFilesDisagree: a text has no complete vector record with the same id,
 // or vektor.dat has more records than metin.dat.
 // errTextTooLong: the text does not fit the uint32 length field.
+// errDirectoryInUse: another open store holds the lock on metin.dat.
 // Author: TASK-1
 var (
 	errTornRecord       = errors.New("torn record")
@@ -89,6 +93,7 @@ var (
 	errDuplicateID      = errors.New("duplicate id")
 	errFilesDisagree    = errors.New("metin.dat and vektor.dat disagree")
 	errTextTooLong      = errors.New("text is longer than 4 GiB")
+	errDirectoryInUse   = errors.New("data directory is already in use")
 )
 
 // DiskDepo stores records durably in metin.dat and vektor.dat.
@@ -142,14 +147,15 @@ type DiskDepo struct {
 }
 
 // AcDiskDepo opens (or creates) metin.dat and vektor.dat in directory,
-// recovers from a crash (see recoverRecords) and rebuilds the id -> offset
-// index. The directory is fsynced so that newly created files survive a
-// power loss. It fails only on I/O errors, not on damaged records.
+// locks the directory (see lockDataFile), recovers from a crash (see
+// recoverRecords) and rebuilds the id -> offset index. The directory is fsynced so that newly created files survive a
+// power loss. It fails on I/O errors and when the directory is already in
+// use, not on damaged records.
 // Author: TASK-1
 // Time: O(s) for s bytes in both files (one sequential read), plus three
 // fsyncs.
 // Space: O(r) for r records in the index.
-// Syscalls: openat, fstat, pread64, ftruncate, fsync, close
+// Syscalls: openat, flock, fstat, pread64, ftruncate, fsync, close
 func AcDiskDepo(directory string) (*DiskDepo, error) {
 	textFile, err := openDataFile(directory, textFileName)
 	if err != nil {
@@ -165,7 +171,10 @@ func AcDiskDepo(directory string) (*DiskDepo, error) {
 		vectorFile:     vectorFile,
 		textOffsetByID: map[uint64]int64{},
 	}
-	openErr := store.recoverRecords()
+	openErr := lockDataFile(textFile)
+	if openErr == nil {
+		openErr = store.recoverRecords()
+	}
 	if openErr == nil {
 		openErr = syncDirectory(directory)
 	}
@@ -187,6 +196,27 @@ func openDataFile(directory, fileName string) (*os.File, error) {
 		return nil, fmt.Errorf("open %s: %w", fileName, err)
 	}
 	return dataFile, nil
+}
+
+// lockDataFile takes an exclusive flock on metin.dat without waiting and
+// returns errDirectoryInUse if another open store holds it. It must run
+// before recovery: recovery in a second process would cut the record that
+// the first process is still writing, which loses confirmed records. The
+// kernel releases the lock when the file is closed or the process ends,
+// also after kill -9, so no stale lock is left behind.
+// Author: TASK-1
+// Time: O(1).
+// Space: O(1).
+// Syscalls: flock
+func lockDataFile(dataFile *os.File) error {
+	err := syscall.Flock(int(dataFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+	if errors.Is(err, syscall.EWOULDBLOCK) {
+		return errDirectoryInUse
+	}
+	if err != nil {
+		return fmt.Errorf("flock %s: %w", dataFile.Name(), err)
+	}
+	return nil
 }
 
 // syncDirectory fsyncs the directory itself, so that the directory entries

@@ -549,6 +549,30 @@ steps:
 - One mutex lets only one `Kaydet` write at a time, so record `i` of both files
   belongs to the same id.
 
+### One process per directory
+
+`AcDiskDepo` takes an exclusive `flock` on `metin.dat` before it reads anything
+and keeps it until `Kapat`. A second node started on the same folder stops with
+`data directory is already in use`.
+
+Without the lock, starting the same command twice could lose confirmed records:
+the second process ran recovery before it noticed that its port was taken, and
+cut the record that the first one was still writing. The offsets in the first
+process were wrong from then on. We started a second node once during a load
+of 1,500 records, five times over: in one of the five runs, 1,197 records that
+had got `OK` could no longer be read, also after a restart.
+
+The kernel releases the lock when the process ends, also after `kill -9`, so a
+restart needs no cleanup.
+
+We repeated this on two machines, a PC and a Raspberry Pi 5 (arm64, 16 KiB
+pages) joined by a cable, with `KOPYA=2`. Without the lock, a second node
+started again and again on the Pi's folder made the Linux kernel kill the first
+node for using about 3.9 GB of memory. With the lock, every second start was
+refused and all records stayed readable. The lock does not slow the cluster
+down: 43-44 ADD per second without it and 43 with it (2,000 ADDs, two runs
+each).
+
 ### Recovery: making the two files agree
 
 A crash can leave half a record, or a text without its vector. On open, both
